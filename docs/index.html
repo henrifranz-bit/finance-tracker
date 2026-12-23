@@ -66,6 +66,7 @@
       <div class="caption"><span id="paceNote"></span><span class="dash">Planned</span></div>
       <div id="monthPick" role="group" aria-label="Month"></div>
     </section>
+    <p id="coverHint" class="notice" hidden></p>
     <p id="backupHint" class="notice" hidden></p>
     <div id="tiles"></div>
     <div id="owedHint" class="group" hidden></div>
@@ -101,8 +102,9 @@
 
   <main id="v-trips" hidden>
     <button type="button" class="back" data-view="month"><svg><use href="#i-chevron-left"/></svg>Dashboard</button>
-    <h1>Trips</h1>
-    <dl id="tripTotals" class="group"></dl>
+    <h1>Savings and trips</h1>
+    <section id="scholarship"><h2>Scholarship savings</h2><dl id="scholarshipTotals" class="group"></dl><p class="foot">For trips, or for a month that goes over budget. It is not part of your monthly budget.</p></section>
+    <section><h2>Trip savings</h2><dl id="tripTotals" class="group"></dl></section>
     <section><h2>Planned trips</h2><div id="trips" class="group"></div></section>
     <section id="otherTrips" hidden></section>
   </main>

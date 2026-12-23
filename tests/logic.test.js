@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as L from "../docs/logic.js";
 
 // Invented figures.
-const base = { ...L.emptySettings(), parents: 1000, scholarship: 500, rate: 2, rentWeekly: 300, tripSavings: 100, tuition: 5000, rentFirst: "2027-03-02", tuitionDate: "2027-03-15", stayStart: "2027-02-10", stayEnd: "2027-04-30" };
+const base = { ...L.emptySettings(), parents: 1500, scholarship: 0, rate: 2, rentWeekly: 300, tripSavings: 100, tuition: 5000, rentFirst: "2027-03-02", tuitionDate: "2027-03-15", stayStart: "2027-02-10", stayEnd: "2027-04-30" };
 const exp = (o) => ({ id: "a", date: "2027-03-05", amount: 10, category: "Groceries", note: "", pot: "budget", ts: 1, ...o });
 
 test("months cover the stay, across a year end", () => {
@@ -175,4 +175,51 @@ test("a running week is compared up to the same weekday", () => {
   assert.deepEqual(w.days, [0, 25, 5, 0, 0, 0, 0]);
   assert.deepEqual(w.categories, [{ category: "Groceries", amount: 30, before: 10 }, { category: "Uni", amount: 0, before: 20 }]);
   assert.equal(L.weekReview(e, "2027-03-08", "2027-03-15").before, 70);
+});
+
+test("the scholarship is saved and never raises the monthly budget", () => {
+  const s = { ...base, scholarship: 100 };
+  assert.equal(L.monthSummary(s, [], "2027-03").free, 3000);
+  assert.deepEqual(["2026-12-31", "2027-01-01", "2027-03-31", "2027-04-01", "2027-07-01"].map((d) => L.scholarshipSummary(s, [], d).total), [0, 600, 600, 1200, 1200]);
+  assert.equal(L.scholarshipSummary(s, [], "2027-03-01").atEnd, 1200);
+  const e = [exp({ pot: "scholarship", amount: 90, split: [{ name: "Max", amount: 40 }] })];
+  assert.equal(L.monthSummary(s, e, "2027-03").spent, 0);
+  assert.equal(L.scholarshipSummary(s, e, "2027-03-10").left, 550);
+});
+test("a month over budget takes scholarship savings only once allowed, and only what it needs", () => {
+  const s = { ...base, scholarship: 100 }, e = [exp({ amount: 3000 }), exp({ id: "b", amount: 150 })];
+  assert.equal(L.coverOffer(s, e, "2027-03", "2027-03-10"), 150);
+  assert.equal(L.monthSummary(s, e, "2027-03").left, -150);
+  assert.equal(L.coverOffer(s, e, "2027-03", "2027-02-20"), 0);
+  assert.equal(L.coverOffer(s, [exp({ amount: 9000 })], "2027-03", "2027-03-10"), 600);
+  const c = { ...s, cover: { "2027-03": 150 } }, m = L.monthSummary(c, e, "2027-03");
+  assert.deepEqual([m.covered, m.free, m.left], [150, 3150, 0]);
+  assert.equal(L.balanceByDay(c, e, "2027-03", 31).at(-1), 0);
+  assert.equal(L.scholarshipSummary(c, e, "2027-03-10").left, 450);
+  assert.equal(L.coverOffer(c, e, "2027-03", "2027-03-10"), 0);
+  assert.equal(L.scholarshipSummary(c, [e[0]], "2027-03-10").left, 600);
+  assert.equal(L.monthSummary(c, [e[0]], "2027-03").left, 0);
+  assert.equal(L.coverOffer(c, [...e, exp({ amount: 20 })], "2027-03", "2027-03-10"), 20);
+  assert.equal(L.forecast(c, e, "2027-05-02").left, L.forecast(s, e, "2027-05-02").left + 150);
+});
+test("a trip can be paid from both savings", () => {
+  const s = { ...base, scholarship: 100, trips: [{ id: "m", name: "Melbourne", budget: 260, start: null, end: null }] };
+  const e = [exp({ pot: "trip", trip: "m", amount: 150 }), exp({ pot: "scholarship", trip: "m", amount: 60 })], t = L.tripSummary(s, e);
+  assert.deepEqual([t.used, t.left, t.trips[0].used, t.unplanned], [150, 50, 210, 0]);
+  assert.equal(L.searchExpenses(e, s.trips, "melbourne scholarship").length, 1);
+  assert.match(L.toCsv(e), /Scholarship savings/);
+  const state = { settings: { ...s, cover: { "2027-03": 12.5 } }, expenses: e };
+  assert.deepEqual(L.readBackup(L.makeBackup(state)), state);
+  assert.deepEqual(L.cleanSettings({ cover: { x: 1, "2027-03": -1, "2027-04": 5 } }).cover, { "2027-04": 5 });
+});
+test("the scholarship arrives every three months and counts the full months only", () => {
+  const s = { ...base, scholarship: 100, stayStart: "2026-11-20", stayEnd: "2027-07-10" }, list = (x) => L.scholarshipPayments(x).map((p) => [p.date, p.euros]);
+  assert.deepEqual(list(s), [["2026-10-01", 300], ["2027-01-01", 300], ["2027-04-01", 300], ["2027-07-01", 300]]);
+  assert.deepEqual(list({ ...s, scholarshipFirst: "2026-11-30" }).map((p) => p[0]), ["2026-11-30", "2027-02-28", "2027-05-30"]);
+  const part = { ...s, scholarshipOther: 40, scholarshipFrom: "2027-02-15", scholarshipTo: "2027-05-01" };
+  assert.deepEqual(list(part), [["2026-10-01", 120], ["2027-01-01", 240], ["2027-04-01", 240], ["2027-07-01", 120]]);
+  assert.deepEqual(list({ ...part, scholarshipOther: null }), [["2027-01-01", 200], ["2027-04-01", 200]]);
+  const x = L.scholarshipSummary({ ...part, scholarshipFirst: "2027-01-15" }, [], "2027-01-20");
+  assert.deepEqual([x.count, x.euros, x.next.date, x.next.until, x.total, x.atEnd], [1, 240, "2027-04-15", "2027-06", 480, 960]);
+  assert.deepEqual(list({ ...s, scholarship: null }), []);
 });

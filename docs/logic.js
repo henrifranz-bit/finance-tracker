@@ -2,8 +2,8 @@
 // Dates are YYYY-MM-DD strings and all date maths is done in UTC.
 
 export const CATEGORIES = ["Groceries", "Eating out", "Transport", "Uni", "Going out", "Shopping", "Trip", "Other"];
-export const NUMBERS = ["parents", "scholarship", "rate", "rentWeekly", "tripSavings", "tuition"];
-export const DATES = ["rentFirst", "tuitionDate", "stayStart", "stayEnd"];
+export const NUMBERS = ["parents", "scholarship", "scholarshipOther", "rate", "rentWeekly", "tripSavings", "tuition"];
+export const DATES = ["rentFirst", "tuitionDate", "stayStart", "stayEnd", "scholarshipFrom", "scholarshipTo", "scholarshipFirst"];
 const SWITCHES = ["rentFromBudget", "tuitionFromBudget"];
 // Figures that can be marked "to confirm".
 export const CONFIRMABLE = ["parents", "rate", "rentFirst", "tripSavings", "tuitionDate", "stayStart", "stayEnd"];
@@ -12,10 +12,12 @@ export function emptySettings() {
   return {
     parents: null, scholarship: null, rate: null, rentWeekly: null, tripSavings: null, tuition: null,
     rentFirst: null, tuitionDate: null, stayStart: null, stayEnd: null,
+    scholarshipOther: null, scholarshipFrom: null, scholarshipTo: null, scholarshipFirst: null,
     rentFromBudget: false, tuitionFromBudget: false,
     paid: {}, confirmed: {},
     rateAuto: true, rateDate: null, rateByMonth: {},
     regular: [], trips: [],
+    cover: {}, // per month: what you allowed the budget to take from the scholarship savings, in A$
   };
 }
 
@@ -94,16 +96,19 @@ export function chargesIn(s, cost, m) {
 export const regularCost = (s, cost, m) => cents(chargesIn(s, cost, m) * cost.amount * (cost.currency === "EUR" ? rateFor(s, m) : 1));
 
 export function monthSummary(s, expenses, m) {
-  const income = cents((s.parents + s.scholarship) * rateFor(s, m));
+  const income = cents(s.parents * rateFor(s, m));
   const rentCount = rentDates(s).filter((d) => monthOf(d) === m).length;
   const rent = cents(rentCount * s.rentWeekly * 2);
   const tuition = s.tuitionDate && monthOf(s.tuitionDate) === m ? s.tuition || 0 : 0;
   const regular = cents(s.regular.reduce((a, cost) => a + regularCost(s, cost, m), 0));
-  const free = cents(income - (s.rentFromBudget ? rent : 0) - (s.tuitionFromBudget ? tuition : 0) - regular);
+  const budget = cents(income - (s.rentFromBudget ? rent : 0) - (s.tuitionFromBudget ? tuition : 0) - regular);
   let spent = 0;
   for (const e of expenses) if (inBudget(e, m)) spent += ownShare(e);
   spent = cents(spent);
-  return { income, rentCount, rent, tuition, regular, free, spent, left: cents(free - spent) };
+  // Takes only what the month really needs, so the savings get money back if an expense is removed later.
+  const covered = cents(Math.min(s.cover[m] || 0, Math.max(0, spent - budget)));
+  const free = cents(budget + covered);
+  return { income, rentCount, rent, tuition, regular, covered, free, spent, left: cents(free - spent) };
 }
 
 // Money left at the end of each day of the month, up to and including `lastDay`. Entry 0 is the start of the month.
@@ -113,7 +118,7 @@ export function balanceByDay(s, expenses, m, lastDay) {
     const day = Number(e.date.slice(8));
     if (inBudget(e, m) && day <= lastDay) spent[day] += ownShare(e);
   }
-  let left = monthSummary(s, [], m).free;
+  let left = monthSummary(s, expenses, m).free;
   return spent.map((x) => (left = cents(left - x)));
 }
 
@@ -128,23 +133,60 @@ export function byCategory(expenses, m) {
 // `unplanned` is what is left of the savings once every trip keeps its budget (or more, if it went over).
 export function tripSummary(s, expenses) {
   const total = cents((s.tripSavings || 0) * s.rate), byTrip = new Map(s.trips.map((t) => [t.id, 0]));
-  let used = 0, other = 0;
-  for (const e of expenses) if (e.pot === "trip") {
-    used += ownShare(e);
-    if (byTrip.has(e.trip)) byTrip.set(e.trip, byTrip.get(e.trip) + ownShare(e)); else other += ownShare(e);
+  let used = 0, other = 0, elsewhere = 0; // elsewhere: planned trips paid from the scholarship savings
+  for (const e of expenses) {
+    const planned = byTrip.has(e.trip);
+    if (e.pot === "trip") { used += ownShare(e); if (!planned) other += ownShare(e); }
+    if (e.pot === "scholarship" && planned) elsewhere += ownShare(e);
+    if (planned) byTrip.set(e.trip, byTrip.get(e.trip) + ownShare(e));
   }
   const trips = s.trips.map((t) => ({ ...t, used: cents(byTrip.get(t.id)) }));
   return {
     total, used: cents(used), left: cents(total - used), trips, other: cents(other),
-    unplanned: cents(total - other - trips.reduce((a, t) => a + Math.max(t.budget, t.used), 0)),
+    unplanned: cents(total + elsewhere - other - trips.reduce((a, t) => a + Math.max(t.budget, t.used), 0)),
   };
+}
+
+// The scholarship per month in euros: the full amount in the months from `scholarshipFrom` to `scholarshipTo`, the other amount outside them.
+export function scholarshipIn(s, m) {
+  const full = (!s.scholarshipFrom || m >= monthOf(s.scholarshipFrom)) && (!s.scholarshipTo || m <= monthOf(s.scholarshipTo));
+  return (full ? s.scholarship : s.scholarshipOther) || 0;
+}
+// It is paid every three months, in advance for that month and the next two. Without a date of its own it starts
+// with the calendar quarter in which your stay begins.
+export const firstScholarship = (s) => s.scholarshipFirst || `${s.stayStart.slice(0, 5)}${String(Math.floor((s.stayStart.slice(5, 7) - 1) / 3) * 3 + 1).padStart(2, "0")}-01`;
+export function scholarshipPayments(s) {
+  const out = [], first = firstScholarship(s), name = (n) => `${Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, "0")}`;
+  for (let n = +first.slice(0, 4) * 12 + +first.slice(5, 7) - 1, i = 0; i < 12; n += 3, i++) {
+    const date = `${name(n)}-${String(Math.min(+first.slice(8), daysIn(name(n)))).padStart(2, "0")}`;
+    if (date > s.stayEnd) break;
+    const euros = cents([n, n + 1, n + 2].reduce((a, k) => a + scholarshipIn(s, name(k)), 0));
+    if (euros) out.push({ date, euros, until: name(n + 2) });
+  }
+  return out;
+}
+// The scholarship is saved. It pays for trips and other
+// expenses you book to it, and for months over budget that you chose to cover.
+export function scholarshipSummary(s, expenses, today) {
+  const all = scholarshipPayments(s), arrived = all.filter((p) => p.date <= today), sum = (list) => cents(list.reduce((a, p) => a + p.euros, 0));
+  const count = arrived.length, euros = sum(arrived), total = cents(euros * s.rate);
+  const used = cents(expenses.reduce((a, e) => a + (e.pot === "scholarship" ? ownShare(e) : 0), 0));
+  const covers = months(s).map((month) => ({ month, amount: monthSummary(s, expenses, month).covered })).filter((c) => c.amount > 0);
+  const left = cents(total - used - covers.reduce((a, c) => a + c.amount, 0));
+  return { count, euros, next: all[count] || null, total, used, covers, left, atEnd: cents(left + (sum(all) - euros) * s.rate) };
+}
+// What the scholarship savings can add to a month that is over budget. Nothing for months that have not started.
+export function coverOffer(s, expenses, m, today) {
+  const short = -monthSummary(s, expenses, m).left;
+  if (short < 0.005 || m > monthOf(today)) return 0;
+  return cents(Math.max(0, Math.min(short, scholarshipSummary(s, expenses, today).left)));
 }
 
 // Does the money last until the last day? Looks at the average day of the past four weeks.
 // Money left over in one month carries on to the next, and each month's budget counts from its first day.
 export function forecast(s, expenses, today) {
   if (today < s.stayStart) return { state: "before" };
-  const all = months(s), free = new Map(all.map((m) => [m, monthSummary(s, [], m).free]));
+  const all = months(s), free = new Map(all.map((m) => [m, monthSummary(s, expenses, m).free]));
   const counted = expenses.filter((e) => e.pot === "budget" && free.has(monthOf(e.date)));
   const spent = counted.reduce((a, e) => a + ownShare(e), 0);
   const available = (date) => all.reduce((a, m) => a + (m <= monthOf(date) ? free.get(m) : 0), 0);
@@ -195,7 +237,7 @@ export function searchExpenses(expenses, trips, query) {
   if (!terms.length) return [];
   return expenses.filter((e) => {
     const month = parse(e.date).toLocaleDateString("en-AU", { month: "long", year: "numeric", timeZone: "UTC" });
-    const text = [e.note, e.category, month, e.pot === "trip" ? trips.find((t) => t.id === e.trip)?.name || "trip savings" : "", ...(e.split || []).map((p) => p.name)].join(" ").toLowerCase();
+    const text = [e.note, e.category, month, trips.find((t) => t.id === e.trip)?.name || (e.pot === "trip" ? "trip savings" : ""), e.pot === "scholarship" ? "scholarship savings" : "", ...(e.split || []).map((p) => p.name)].join(" ").toLowerCase();
     const amounts = [e.amount, ownShare(e), e.eur].filter(Boolean).map((n) => n.toFixed(2));
     return terms.every((t) => {
       const number = t.replace(/^(a\$|\$|€)/, "").replace(",", ".");
@@ -285,6 +327,7 @@ export function cleanSettings(data) {
   s.rateAuto = data.rateAuto !== false;
   if (isDate(data.rateDate)) s.rateDate = data.rateDate;
   if (isObject(data.rateByMonth)) for (const [m, r] of Object.entries(data.rateByMonth)) if (isDate(m + "-01") && Number.isFinite(r) && r > 0) s.rateByMonth[m] = r;
+  if (isObject(data.cover)) for (const [m, a] of Object.entries(data.cover)) if (isDate(m + "-01") && positive(a)) s.cover[m] = cents(a);
   if (Array.isArray(data.regular)) s.regular = data.regular.map(cleanRegular).filter(Boolean);
   if (Array.isArray(data.trips)) s.trips = data.trips.map(cleanTrip).filter(Boolean);
   if (isObject(data.paid)) for (const k of Object.keys(data.paid)) if (data.paid[k] === true) s.paid[k] = true;
@@ -308,7 +351,7 @@ function cleanTrip(t) {
 function extras(e, amount) {
   const out = {};
   if (positive(e.eur) && positive(e.rate)) Object.assign(out, { eur: cents(e.eur), rate: e.rate });
-  if (e.pot === "trip" && e.trip) out.trip = String(e.trip);
+  if (["trip", "scholarship"].includes(e.pot) && e.trip) out.trip = String(e.trip);
   if (Array.isArray(e.split)) {
     const split = e.split.filter((p) => isObject(p) && String(p.name || "").trim() && positive(p.amount))
       .map((p) => ({ name: String(p.name).trim().slice(0, 40), amount: cents(p.amount), settled: p.settled === true }));
@@ -325,7 +368,7 @@ export function cleanExpense(e) {
     amount: cents(e.amount),
     category: CATEGORIES.includes(e.category) ? e.category : "Other",
     note: String(e.note || "").slice(0, 80),
-    pot: e.pot === "trip" ? "trip" : "budget",
+    pot: ["trip", "scholarship"].includes(e.pot) ? e.pot : "budget",
     ts: Number(e.ts) || 0,
     ...extras(e, cents(e.amount)),
   };
@@ -353,7 +396,7 @@ export function toCsv(expenses) {
     return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   const rows = [...expenses].sort((a, b) => (a.date < b.date ? -1 : 1))
-    .map((e) => [e.date, e.category, e.note, e.pot === "trip" ? "Trip savings" : "Monthly budget", e.amount.toFixed(2), ownShare(e).toFixed(2),
+    .map((e) => [e.date, e.category, e.note, { trip: "Trip savings", scholarship: "Scholarship savings" }[e.pot] || "Monthly budget", e.amount.toFixed(2), ownShare(e).toFixed(2),
       (e.split || []).map((p) => `${p.name} ${p.amount.toFixed(2)}${p.settled ? " (paid back)" : ""}`).join("; ")]);
   return [["Date", "Category", "Note", "Paid from", "Amount paid (AUD)", "Your share (AUD)", "Owed by"], ...rows].map((r) => r.map(cell).join(",")).join("\r\n");
 }

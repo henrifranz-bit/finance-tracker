@@ -31,7 +31,7 @@ const server = http.createServer((q, r) => {
   await shot("setup");
   await page.click("#setupDone"); assert.match(await text("#setupError"), /first day/);
   await page.waitForFunction(() => document.querySelector("#f-rate").value === "1.8"); // the live rate fills itself in
-  for (const [k, v] of Object.entries({ stayStart: "2027-02-10", stayEnd: "2027-04-30", parents: "1.000", scholarship: "500", rate: "1,8", rentWeekly: "300", rentFirst: "2027-03-02", tuition: "5.000", tuitionDate: "2027-03-15", tripSavings: "100" })) { await page.fill("#f-" + k, v); await page.locator("#f-" + k).blur(); }
+  for (const [k, v] of Object.entries({ stayStart: "2027-02-10", stayEnd: "2027-04-30", parents: "1.500", scholarship: "500", scholarshipFrom: "2027-02-01", scholarshipTo: "2027-03-31", scholarshipOther: "100", rate: "1,8", rentWeekly: "300", rentFirst: "2027-03-02", tuition: "5.000", tuitionDate: "2027-03-15", tripSavings: "100" })) { await page.fill("#f-" + k, v); await page.locator("#f-" + k).blur(); }
   assert.equal(await page.inputValue("#f-rate"), "1.8");
   await page.click("#setupDone");
   assert.equal(await text("#left"), "A$2,700"); await fits();
@@ -84,6 +84,7 @@ const server = http.createServer((q, r) => {
   await page.fill("#f-rate", "abc"); await page.locator("#f-rate").blur(); assert.equal(await page.inputValue("#f-rate"), "1.8");
   await page.fill("#f-stayEnd", "2026-01-01"); await page.locator("#f-stayEnd").blur(); assert.equal(await page.inputValue("#f-stayEnd"), "2027-04-30");
 
+  assert.match(await text("#h-scholarshipFirst"), /Without a date: 1 January 2027/);
   // Live rate: it arrives by itself, survives a failed update, and gives way to an own rate
   await page.check("#f-rateAuto"); await page.waitForFunction(() => /European Central Bank, 19 Mar/.test(document.querySelector("#h-rate").textContent));
   rate = 2; await page.reload(); await page.waitForFunction(() => document.querySelector("#ledger").textContent.includes("A$3,000"));
@@ -125,7 +126,13 @@ const server = http.createServer((q, r) => {
   assert.match(await text("#converted"), /A\$90\.00 at A\$1\.8/); assert.equal(await page.locator("#e-pot option:checked").innerText(), "Melbourne"); await shot("euro");
   await page.click("#sheetSave"); assert.match(await text("#trips"), /Melbourne\s+A\$90 of A\$80[^]*A\$10 over/); await full("trips"); await fits();
   await page.locator("#otherTrips .row", { hasText: "€50.00" }).click(); assert.equal(await text("#amount"), "€50"); await page.click("#sheetClose");
-  await tab("month"); assert.match(await text("#tiles"), /Semester forecast/); await full("month-new"); await fits();
+  await add("20", "Trip");
+  // The trip savings are used up, so the next trip expense comes from the scholarship
+  await page.click("#openAdd"); await page.keyboard.type("25"); await page.click('#cats button:text-is("Trip")');
+  assert.equal(await page.locator("#e-pot option:checked").innerText(), "Melbourne, from scholarship"); await page.click("#sheetSave");
+  assert.match(await text("#scholarshipTotals"), /Saved so far\s+A\$1,980[^]*1 April\s+A\$540\s+€300 for April to June[^]*−A\$25[^]*Left\s+A\$1,955/); await full("savings");
+  await page.locator("#otherTrips .row", { hasText: "from scholarship" }).click(); assert.equal(await page.locator("#e-pot option:checked").innerText(), "Melbourne, from scholarship"); await page.click("#sheetDelete");
+  await tab("month"); assert.match(await text("#tiles"), /Scholarship savings\s+A\$1,980/); assert.match(await text("#tiles"), /Semester forecast/); await full("month-new"); await fits();
   await tab("figures");
 
   // The note picks the category, unless one was tapped, and a correction is remembered
@@ -143,6 +150,13 @@ const server = http.createServer((q, r) => {
   await tab("month"); await page.locator("#tiles button", { hasText: "This week" }).click();
   assert.match(await text("#weekDates"), /15 March to 21 March/); assert.ok(await page.isDisabled("#weekNext")); await full("week"); await fits();
   await page.click("#weekBack"); assert.equal(await text("#weekTitle"), "Last week"); assert.match(await text("#weekCategories"), /No expenses/); await page.click("#weekNext");
+
+  // Over budget: the scholarship savings step in only when asked, and can be put back
+  await tab("month"); assert.ok(await page.isHidden("#coverHint"));
+  await add("2000", "Uni", { "#e-note": "Laptop" }); assert.match(await text("#leftLabel"), /Over budget/); assert.match(await text("#coverHint"), /March is A\$[\d.]+ over budget/); await shot("cover");
+  await page.click("#coverHint button"); assert.equal(await text("#left"), "A$0"); assert.match(await text("#coverHint"), /went into the March budget/); assert.match(await text("#ledger"), /From scholarship savings/); await shot("covered"); await fits();
+  await page.click("#coverHint button"); assert.match(await text("#leftLabel"), /Over budget/); await page.click("#toast button"); assert.equal(await text("#left"), "A$0");
+  await tab("expenses"); await page.locator("#expenses .row", { hasText: "Laptop" }).click(); await page.click("#sheetDelete"); await tab("month"); assert.ok(await page.isHidden("#coverHint")); assert.match(await text("#tiles"), /Scholarship savings\s+A\$1,980/);
 
   // Backup reminder: appears after two weeks, can wait three days, goes away after a backup
   const jump = async (d) => { await page.clock.setFixedTime(new Date(d + "T09:00:00+10:00")); await page.reload(); await page.locator("#hero").waitFor(); };

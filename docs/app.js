@@ -2,7 +2,7 @@ import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
   isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
   makeBackup, readBackup, toCsv, rateFor, applyLiveRate, readRate, remindersFile,
-  ownShare, regularCost, forecast, owedToYou, personKey, equalPart, guessCategory, searchExpenses, mondayOf, weekReview, addDays,
+  ownShare, regularCost, forecast, scholarshipSummary, firstScholarship, coverOffer, owedToYou, personKey, equalPart, guessCategory, searchExpenses, mondayOf, weekReview, addDays,
 } from "./logic.js";
 
 const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
@@ -138,6 +138,30 @@ function renderWeek() {
   $("weekLargest").hidden = !w.largest.length;
   $("weekLargest").replaceChildren(el("h2", null, "Largest expenses"), el("div", "group", ...w.largest.map(expenseRow)));
 }
+// Over budget: offer the scholarship savings. Covered: say so, and let it be taken back.
+function renderCover(c, today) {
+  const s = state.settings, m = month, name = dateText(m + "-01", { month: "long" }), offer = coverOffer(s, state.expenses, m, today);
+  $("coverHint").hidden = !offer && !c.covered;
+  if ($("coverHint").hidden) return;
+  $("coverHint").classList.toggle("calm", !offer);
+  const set = (amount, text) => {
+    const before = s.cover[m];
+    const put = (v) => { if (v) s.cover[m] = v; else delete s.cover[m]; const saved = save(); render(); return saved; };
+    if (put(amount)) toast(text, () => { if (state.settings === s) put(before); });
+  };
+  const b = el("button", null, offer ? `Use ${money(offer, 2)} from the savings` : "Put it back");
+  b.type = "button";
+  b.addEventListener("click", () => (offer ? set(Math.round((c.covered + offer) * 100) / 100, `${money(offer, 2)} moved to ${name}`) : set(0, "Put back into the scholarship savings")));
+  $("coverHint").replaceChildren(offer
+    ? `${name} is ${money(-c.left, 2)} over budget. Your scholarship savings can cover ${offer < -c.left - 0.005 ? "part of it" : "it"}.`
+    : `${money(c.covered, 2)} from your scholarship savings went into the ${name} budget.`, el("br"), b);
+}
+function scholarshipWidget(today) {
+  const s = state.settings, x = scholarshipSummary(s, state.expenses, today);
+  const w = widget("Scholarship savings", money(x.left), x.next ? `Next payment: ${euro(x.next.euros)} on ${dateText(x.next.date, { day: "numeric", month: "long" })}` : "No more payments during your stay", "", null, "trips");
+  w.classList.add("span");
+  return w;
+}
 function forecastWidget(today) {
   const s = state.settings, f = forecast(s, state.expenses, today), end = dateText(s.stayEnd, { day: "numeric", month: "long" });
   const [title, hint, cls] = f.state === "before" ? ["Starts with your stay", "After your first week, this shows whether the money lasts.", ""]
@@ -146,7 +170,9 @@ function forecastWidget(today) {
     : f.left < 0 ? [f.short <= today ? "Already over budget" : `Runs out around ${dateText(f.short, { day: "numeric", month: "long" })}`, `At ${money(f.pace)} a day, ${money(-f.left)} are missing by ${end}.`, "bad"]
     : f.short ? [`Tight around ${dateText(f.short, { day: "numeric", month: "long" })}`, `At ${money(f.pace)} a day it recovers later, with ${money(f.left)} left on ${end}.`, "bad"]
     : ["The money lasts", `At ${money(f.pace)} a day, about ${money(f.left)} are left on ${end}.`, "good"];
-  const w = widget("Semester forecast", title, hint, "");
+  const spare = f.state === "running" && f.left < 0 && hasScholarship() ? scholarshipSummary(s, state.expenses, today).atEnd : 0;
+  const help = spare > 0 ? ` Your scholarship savings could cover ${spare >= -f.left ? "that" : money(spare) + " of it"}.` : "";
+  const w = widget("Semester forecast", title, hint + help, "");
   w.classList.add("span");
   if (cls) w.querySelector("b").className = cls;
   return w;
@@ -209,6 +235,7 @@ function renderMonth() {
   const on = $("monthPick").querySelector("[aria-pressed=true]");
   $("monthPick").scrollLeft = on.offsetLeft - ($("monthPick").clientWidth - on.offsetWidth) / 2;
 
+  renderCover(c, today);
   renderBackupHint(today);
 
   // Tiles
@@ -219,6 +246,7 @@ function renderMonth() {
     widget("Trip savings", money(t.left), `left of ${money(t.total)}`, "", ring(t.total ? t.left / t.total : 0), "trips"),
     widget("Paid", `${paid} of ${due.length}`, `${money(due.reduce((a, p) => a + (p.paid ? 0 : p.amount), 0))} still to pay`, "", ring(due.length ? paid / due.length : 0), "payments"),
     widget("Spent", money(c.spent), c.free > 0 ? `${Math.round((c.spent / c.free) * 100)}% of ${money(c.free)}` : "No budget this month", "", ring(c.free > 0 ? c.spent / c.free : 0), "expenses"),
+    ...(hasScholarship() ? [scholarshipWidget(today)] : []),
     weekWidget(today),
     forecastWidget(today),
   );
@@ -251,10 +279,11 @@ function renderMonth() {
   // Budget
   $("budgetTitle").textContent = `Budget for ${dateText(month + "-01", { month: "long" })}`;
   const rentHint = `${plural(c.rentCount, "payment")} of ${money(s.rentWeekly * 2)}`;
-  const rows = [ledgerRow("Parents", money(s.parents * rateFor(s, month)), euro(s.parents)), ledgerRow("Scholarship", money(s.scholarship * rateFor(s, month)), euro(s.scholarship))];
+  const rows = [ledgerRow("Parents", money(s.parents * rateFor(s, month)), euro(s.parents))];
   if (s.rentFromBudget) rows.push(ledgerRow("Rent", money(-c.rent), rentHint));
   if (s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition", money(-c.tuition), "Due " + fmtDate(s.tuitionDate)));
   if (c.regular) rows.push(ledgerRow("Regular costs", money(-c.regular), s.regular.filter((k) => regularCost(s, k, month)).map((k) => k.name).join(", ")));
+  if (c.covered) rows.push(ledgerRow("From scholarship savings", money(c.covered)));
   rows.push(ledgerRow("For living", money(c.free), `At A$${rateFor(s, month)} for €1`, "sum"));
   if (!s.rentFromBudget && c.rent) rows.push(ledgerRow("Rent, paid separately", money(c.rent), rentHint));
   if (!s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition, paid separately", money(c.tuition), "Due " + fmtDate(s.tuitionDate)));
@@ -389,9 +418,18 @@ function editRegular(cost) {
 const tripDates = (t) => (t.start ? dateText(t.start, { day: "numeric", month: "short" }) + (t.end && t.end !== t.start ? " to " + dateText(t.end, { day: "numeric", month: "short" }) : "") : "");
 function renderTrips() {
   const s = state.settings, t = tripSummary(s, state.expenses);
+  const x = scholarshipSummary(s, state.expenses, todayDate());
+  $("scholarship").hidden = !hasScholarship();
+  $("scholarshipTotals").replaceChildren(
+    ledgerRow("Saved so far", money(x.total), x.count ? `${plural(x.count, "payment")}, ${euro(x.euros)} at A$${s.rate}` : null),
+    ...(x.next ? [ledgerRow(`Next payment on ${dateText(x.next.date, { day: "numeric", month: "long" })}`, money(x.next.euros * s.rate), `${euro(x.next.euros)} for ${dateText(x.next.date, { month: "long" })} to ${dateText(x.next.until + "-01", { month: "long" })}`)] : []),
+    ...(x.used ? [ledgerRow("Trips and other expenses", money(-x.used))] : []),
+    ...x.covers.map((c) => ledgerRow(`Moved to ${dateText(c.month + "-01", { month: "long" })}`, money(-c.amount), "Covered a month over budget")),
+    ledgerRow("Left", money(x.left), x.next ? `${money(x.atEnd)} by the end of your stay if you do not use more` : null, "sum"));
+  const helped = t.unplanned < 0 && -t.unplanned <= x.left;
   $("tripTotals").replaceChildren(
     ledgerRow("Saved", money(t.total), `${euro(s.tripSavings)} at A$${s.rate}`), ledgerRow("Used", money(-t.used)), ledgerRow("Left", money(t.left), null, "sum"),
-    ...(t.trips.length ? [ledgerRow(t.unplanned < 0 ? "Planned too much" : "Not planned yet", money(Math.abs(t.unplanned)), t.unplanned < 0 ? "Your trips need more than you saved" : "Free for another trip")] : []));
+    ...(t.trips.length ? [ledgerRow(helped ? "Needed from the scholarship" : t.unplanned < 0 ? "Planned too much" : "Not planned yet", money(Math.abs(t.unplanned)), helped ? "Your trips need more than the trip savings" : t.unplanned < 0 ? "Your trips need more than you saved" : "Free for another trip")] : []));
   $("trips").replaceChildren(...t.trips.map((x) => {
     const over = x.used > x.budget, bar = meter(x.used / x.budget);
     if (over) bar.firstChild.style.background = "var(--crit)";
@@ -401,15 +439,15 @@ function renderTrips() {
     b.addEventListener("click", () => editTrip(s.trips.find((y) => y.id === x.id)));
     return b;
   }), addRow("Plan a trip", () => editTrip()));
-  const spent = newestFirst(state.expenses.filter((e) => e.pot === "trip"));
+  const spent = newestFirst(state.expenses.filter((e) => e.pot !== "budget"));
   $("otherTrips").hidden = !spent.length;
-  if (spent.length) $("otherTrips").replaceChildren(el("h2", null, "Trip expenses"), el("div", "group", ...spent.map(expenseRow)));
+  if (spent.length) $("otherTrips").replaceChildren(el("h2", null, "Paid from savings"), el("div", "group", ...spent.map(expenseRow)));
 }
 function editTrip(trip) {
   const s = state.settings;
   editRecord({
     title: trip ? "Edit trip" : "Plan a trip", isNew: !trip,
-    note: trip ? "If you delete the trip, its expenses stay in your trip savings." : "The budget is set aside from your trip savings.",
+    note: trip ? "If you delete the trip, its expenses stay in your savings." : "The budget is set aside from your trip savings. If they are not enough, the scholarship savings can help.",
     fields: [["name", "Name", "text", "Melbourne"], ["budget", "Budget (A$)", "num"], ["start", "From (optional)", "date"], ["end", "To (optional)", "date"]],
     values: trip || {},
     check: (v) => {
@@ -428,7 +466,7 @@ function editTrip(trip) {
 const newestFirst = (list) => [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.ts - a.ts));
 function expenseRow(e) {
   const b = el("button", "row", categoryTile(e.category),
-    el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot === "trip" && (state.settings.trips.find((t) => t.id === e.trip)?.name || "from trip savings"), e.eur && "€" + e.eur.toFixed(2), e.split && `your share of ${money(e.amount, 2)}`].filter(Boolean).join(", "))),
+    el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot !== "budget" && state.settings.trips.find((t) => t.id === e.trip)?.name, e.pot === "scholarship" ? "from scholarship" : e.pot === "trip" && !state.settings.trips.some((t) => t.id === e.trip) && "from trip savings", e.eur && "€" + e.eur.toFixed(2), e.split && `your share of ${money(e.amount, 2)}`].filter(Boolean).join(", "))),
     el("span", "amt", money(ownShare(e), 2)));
   b.type = "button";
   b.setAttribute("aria-label", `Edit ${e.note || e.category}, ${money(ownShare(e), 2)}, ${fmtDate(e.date)}`);
@@ -525,13 +563,18 @@ function readSplitNames() {
   if (split.length !== old.length) splitByHand = false;
   showAmount();
 }
+const hasScholarship = () => state.settings.scholarship > 0 || state.settings.scholarshipOther > 0 || state.expenses.some((e) => e.pot === "scholarship");
 function fillPots() {
-  $("e-pot").replaceChildren(...[["budget", "Monthly budget"], ["trip", "Trip savings"], ...state.settings.trips.map((t) => ["trip:" + t.id, t.name])].map(([v, text]) => { const o = el("option", null, text); o.value = v; return o; }));
+  const { trips } = state.settings, list = [["budget", "Monthly budget"], ["trip", "Trip savings"], ...trips.map((t) => ["trip:" + t.id, t.name])];
+  if (hasScholarship()) list.push(["scholarship", "Scholarship savings"], ...trips.map((t) => ["scholarship:" + t.id, `${t.name}, from scholarship`]));
+  $("e-pot").replaceChildren(...list.map(([v, text]) => { const o = el("option", null, text); o.value = v; return o; }));
 }
-// The trip that is on at the chosen date, otherwise the trip savings in general.
+// The trip that is on at the chosen date, otherwise the savings in general. Once the trip savings are used up, the scholarship pays.
 function tripPot() {
   const d = $("e-date").value, t = state.settings.trips.find((x) => x.start && d >= x.start && d <= (x.end || x.start));
-  return t ? "trip:" + t.id : "trip";
+  const { settings: s, expenses } = state;
+  const pot = tripSummary(s, expenses).left <= 0 && hasScholarship() && scholarshipSummary(s, expenses, todayDate()).left > 0 ? "scholarship" : "trip";
+  return t ? `${pot}:${t.id}` : pot;
 }
 function pressKey(k) {
   if (k === "back") typed = typed.slice(0, -1);
@@ -577,8 +620,8 @@ function openSheet(expense) {
   categoryPicked = potPicked = !!expense;
   chooseCategory(expense ? expense.category : CATEGORIES[0]);
   if (expense) {
-    $("e-pot").value = expense.trip ? "trip:" + expense.trip : expense.pot;
-    if (!$("e-pot").value) $("e-pot").value = "trip"; // its trip was deleted
+    $("e-pot").value = expense.trip ? `${expense.pot}:${expense.trip}` : expense.pot;
+    if (!$("e-pot").value) $("e-pot").value = expense.pot; // its trip was deleted
   }
   showAmount();
   sheetMessage();
@@ -618,15 +661,17 @@ function deleteExpense() {
 // ---------- figures form, shared by setup and the Settings tab ----------
 const FIELDS = [
   ["Your stay", [["stayStart", "First day", "date"], ["stayEnd", "Last day", "date"]]],
-  ["Monthly income", [["parents", "From parents (€)", "num", "For living costs"], ["scholarship", "Scholarship (€)", "num"], ["rateAuto", "Live exchange rate", "switch", "Updates daily when you are online"], ["rate", "A$ for €1", "num", "Your own rate"]]],
+  ["Monthly budget", [["parents", "From parents (€)", "num", "Your budget for each month"], ["rateAuto", "Live exchange rate", "switch", "Updates daily when you are online"], ["rate", "A$ for €1", "num", "Your own rate"]]],
   ["Rent", [["rentWeekly", "Rent per week (A$)", "num"], ["rentFirst", "First rent payment", "date"], ["rentFromBudget", "Rent comes out of my budget", "switch", "Off means it is paid separately"]]],
   ["Tuition", [["tuition", "Tuition fee (A$)", "num"], ["tuitionDate", "Tuition due", "date"], ["tuitionFromBudget", "Tuition comes out of my budget", "switch", "Off means it is paid separately"]]],
+  ["Scholarship savings", [["scholarship", "Full amount per month (€)", "num", "Saved for trips and as a backup"], ["scholarshipFrom", "Full amount from", "date", "First month at university"], ["scholarshipTo", "Full amount until", "date", "Last month at university"], ["scholarshipOther", "Other months (€)", "num", "Per month, outside these dates"], ["scholarshipFirst", "First payment", "date"]]],
   ["Trip savings", [["tripSavings", "Saved (€)", "num", "Kept apart from the monthly budget"]]],
 ];
 function hintFor(k, fallback) {
   const s = state.settings;
   if (k === "rentWeekly" && s.rentWeekly) return `${money(s.rentWeekly * 2)} every two weeks`;
   if (k === "rentFirst" && s.rentFirst) return `Then every second ${dateText(s.rentFirst, { weekday: "long" })}`;
+  if (k === "scholarshipFirst") return `Three months in advance${s.scholarshipFirst || !s.stayStart ? "" : `. Without a date: ${dateText(firstScholarship(s), { day: "numeric", month: "long", year: "numeric" })}`}`;
   if (k === "rate" && s.rateAuto) return s.rateDate ? `European Central Bank, ${dateText(s.rateDate, { day: "numeric", month: "short" })}` : "Not updated yet";
   return fallback || "";
 }
@@ -665,6 +710,7 @@ function changeFigure(host, k, type, input, small, hint) {
   if (!setup && value === null && ["rate", "stayStart", "stayEnd"].includes(k)) return reject("This one is needed, so the old value stays.");
   const next = { ...s, [k]: value };
   if (next.stayStart && next.stayEnd && next.stayEnd < next.stayStart) return reject("The last day has to be after the first day.");
+  if (next.scholarshipFrom && next.scholarshipTo && next.scholarshipTo < next.scholarshipFrom) return reject("The last month has to be after the first month.");
   s[k] = value;
   if (k === "rate" && value !== null) {
     if (s.rateAuto) toast("Live rate switched off, your own rate is used");
