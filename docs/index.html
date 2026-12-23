@@ -85,8 +85,10 @@
   <main id="v-payments" hidden><h1>Payments</h1><p class="lead" id="paySub"></p><div id="payments"></div>
     <section><h2>Regular costs</h2><div id="regular" class="group"></div><p class="foot" id="regularNote"></p></section>
     <section id="reminders"><h2>Reminders</h2>
-      <div class="group"><button type="button" class="row" id="remind"><span class="tile"><svg><use href="#i-calendar-plus"/></svg></span><span class="what">Add to the iPhone calendar<small>Alerts two days before and on the day</small></span></button></div>
-      <p class="foot">Choose Calendar in the menu that opens. If it is not there, choose Save to Files, open the file in the Files app and tap Add All.</p>
+      <div class="group"><button type="button" class="row" id="remind"><span class="tile"><svg><use href="#i-calendar-plus"/></svg></span><span class="what">Add to the iPhone calendar<small>Alerts two days before and on the day</small></span></button>
+        <button type="button" class="row" id="remindMail"><span class="tile"><svg><use href="#i-upload"/></svg></span><span class="what">Send the file by mail<small>If the calendar does not open</small></span></button></div>
+      <p class="foot">Tap Add All when the events appear. If they do not, send the file to yourself with the Mail app and open it from that mail. A file saved in the Files app only shows the events, without a way to add them.</p>
+      <p class="foot">You only need to add them again if a date or an amount changes. Delete the old entries first, otherwise they can appear twice.</p>
     </section>
   </main>
 

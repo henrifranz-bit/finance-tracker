@@ -822,11 +822,14 @@ async function exportBackup() {
   save(); render();
   toast("Backup file created");
 }
-async function exportReminders() {
+async function exportReminders(byMail) {
   if (preview) return toast("Reminders work in the installed app, not in this preview.");
   const text = remindersFile(state.settings, todayDate());
   if (!text) return toast("There are no open payments to remind you of.");
-  await deliver("payment-reminders.ics", text, "text/calendar");
+  if (byMail || !navigator.serviceWorker?.controller) return deliver("payment-reminders.ics", text, "text/calendar");
+  const file = new Response(text, { headers: { "content-type": "text/calendar; charset=utf-8", "cache-control": "no-store" } });
+  await (await caches.open("payment-reminders")).put("payment-reminders.ics", file);
+  location.href = "payment-reminders.ics"; // answered by sw.js
 }
 async function exportCsv() {
   if (preview) return toast("Exports work in the installed app, not in this preview.");
@@ -959,7 +962,8 @@ $("setupDone").addEventListener("click", () => {
   show("month");
 });
 $("exportBackup").addEventListener("click", exportBackup);
-$("remind").addEventListener("click", exportReminders);
+$("remind").addEventListener("click", () => exportReminders(false));
+$("remindMail").addEventListener("click", () => exportReminders(true));
 $("exportCsv").addEventListener("click", exportCsv);
 document.querySelectorAll("[data-act=import]").forEach((b) => b.addEventListener("click", () => $("file").click()));
 $("file").addEventListener("change", async () => { const f = $("file").files[0]; $("file").value = ""; if (f) await importFile(f); });
@@ -982,6 +986,7 @@ updateRate();
 if (!preview) {
   navigator.storage?.persist?.();
   if ("serviceWorker" in navigator) {
+    caches.delete("payment-reminders").catch(() => {}); // left over from the last time reminders were added
     // Look for a new version whenever the app comes to the front, and switch to it unless something is being typed.
     const updating = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register("sw.js").then((reg) => {

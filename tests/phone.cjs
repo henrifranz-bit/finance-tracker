@@ -100,9 +100,14 @@ const server = http.createServer((q, r) => {
 
   // Reminders
   await tab("payments"); if (shots) await page.screenshot({ path: `${shots}/payments-full.png`, fullPage: true });
+  await page.evaluate(() => navigator.serviceWorker.ready); await page.waitForFunction(() => navigator.serviceWorker.controller);
+  const seen = page.waitForResponse(/payment-reminders\.ics/);
   const [ics] = await Promise.all([page.waitForEvent("download"), page.click("#remind")]);
   assert.equal(ics.suggestedFilename(), "payment-reminders.ics");
   assert.equal(fs.readFileSync(await ics.path(), "utf8").match(/BEGIN:VEVENT/g).length, 3);
+  const answer = await seen; assert.match(answer.headers()["content-type"], /^text\/calendar/); assert.ok(answer.fromServiceWorker());
+  assert.ok(await page.isVisible("#payments")); // the app stays open behind it
+  const [mail] = await Promise.all([page.waitForEvent("download"), page.click("#remindMail")]); assert.equal(fs.readFileSync(await mail.path(), "utf8"), fs.readFileSync(await ics.path(), "utf8"));
   await tab("figures");
 
   // Regular cost: refused without a name, then taken off the month
