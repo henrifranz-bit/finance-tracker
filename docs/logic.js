@@ -17,6 +17,7 @@ export function emptySettings() {
     paid: {}, confirmed: {},
     rateAuto: true, rateDate: null, rateByMonth: {},
     regular: [], trips: [],
+    plan: null, planAsked: 0, // the accepted shape of the planned line, and how many days the last answered check covered
     cover: {}, // per month: what you allowed the budget to take from the scholarship savings, in A$
   };
 }
@@ -204,6 +205,110 @@ export function forecast(s, expenses, today) {
   return { state: "running", pace: cents(pace), left: cents(left), short };
 }
 
+// ---- Spending pattern ----
+const PATTERN_DAYS = 28; // checks run on whole blocks of four weeks, so a result does not change from day to day
+const weekdayOf = (date) => (parse(date).getUTCDay() + 6) % 7; // Monday is 0
+const partOf = (date) => Math.min(2, Math.floor((Number(date.slice(8)) - 1) / 10)); // days 1 to 10, 11 to 20, 21 to the end
+export const inBlock = (day, { start, length }) => (day - start + 7) % 7 < length;
+const mean = (list) => list.reduce((a, v) => a + v, 0) / (list.length || 1);
+
+// Repeatable random numbers (mulberry32), so that the same expenses always give the same answer.
+function randomFrom(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+// Finds the candidate whose groups stand out most, and accepts it only if shuffled days stand out as much in less than `limit` of all tries.
+// `keep` is how much of the difference is likely to be real, given how far shuffled days get by chance.
+function standsOut(amounts, groups, groupCount, candidates, limit) {
+  const values = amounts.map(Math.sqrt); // keeps a few expensive days from hiding what is usual
+  const total = values.reduce((a, v) => a + v, 0), counts = Array(groupCount).fill(0);
+  for (const g of groups) counts[g]++;
+  const strongest = (list) => {
+    const sums = Array(groupCount).fill(0);
+    list.forEach((v, i) => { sums[groups[i]] += v; });
+    let best = { score: 0, candidate: null };
+    for (const candidate of candidates) {
+      let sum = 0, n = 0;
+      for (const g of candidate) { sum += sums[g]; n += counts[g]; }
+      const rest = list.length - n;
+      if (!n || !rest) continue;
+      const diff = sum / n - (total - sum) / rest, score = diff > 0 ? (diff * diff * n * rest) / list.length : 0;
+      if (score > best.score) best = { score, candidate };
+    }
+    return best;
+  };
+  const found = strongest(values), random = randomFrom(values.length), shuffled = [...values], rounds = 1000;
+  if (!found.candidate) return null;
+  let asStrong = 0, chance = 0;
+  for (let r = 0; r < rounds; r++) {
+    for (let i = shuffled.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]; }
+    const { score } = strongest(shuffled);
+    chance += score / rounds;
+    if (score >= found.score - 1e-9) asStrong++;
+  }
+  return asStrong / rounds < limit ? { candidate: found.candidate, keep: 1 - chance / found.score } : null;
+}
+// Average day inside and outside the pattern, and the cautious weight for the planned line.
+function levels(values, isHigh, keep) {
+  const high = mean(values.filter((_, i) => isHigh(i))), low = mean(values.filter((_, i) => !isHigh(i))), all = mean(values);
+  const weight = Math.min(4, (all + keep * (high - all)) / Math.max(1e-9, all + keep * (low - all)));
+  return weight >= 1.15 ? { high: cents(high), low: cents(low), weight: Math.round(weight * 100) / 100 } : null;
+}
+// A more expensive weekend is the likely case, so it is tried first and needs less proof. Other days are tried from three months on.
+const WEEKENDS = [{ start: 4, length: 2 }, { start: 5, length: 2 }, { start: 4, length: 3 }];
+const BLOCKS = [1, 2, 3, 4].flatMap((length) => Array.from({ length: 7 }, (_, start) => ({ start, length })));
+
+// Weekday pattern from four weeks on, pattern within the month from three months on.
+export function spendingPattern(s, expenses, today) {
+  const budget = expenses.filter((e) => e.pot === "budget" && e.date >= s.stayStart && e.date <= s.stayEnd && e.date < today);
+  if (!budget.length) return { state: "early", days: PATTERN_DAYS };
+  const from = budget.reduce((a, e) => (e.date < a ? e.date : a), today);
+  const complete = daysBetween(from, today <= s.stayEnd ? today : addDays(s.stayEnd, 1)), days = Math.floor(complete / PATTERN_DAYS) * PATTERN_DAYS;
+  if (!days) return { state: "early", days: PATTERN_DAYS - complete };
+  const dates = Array.from({ length: days }, (_, i) => addDays(from, i)), byDate = new Map(dates.map((d) => [d, 0]));
+  for (const e of budget) if (byDate.has(e.date)) byDate.set(e.date, byDate.get(e.date) + ownShare(e));
+  // The two most expensive days of every four weeks count only as much as the next one, so a big purchase is no pattern.
+  const cap = [...byDate.values()].sort((a, b) => b - a)[(days / PATTERN_DAYS) * 2], values = dates.map((d) => Math.min(cap, byDate.get(d)));
+  const weekdays = dates.map(weekdayOf);
+  const averages = Array.from({ length: 7 }, (_, g) => cents(mean(values.filter((_, i) => weekdays[i] === g))));
+
+  const find = (blocks, limit) => standsOut(values, weekdays, 7, blocks.map((b) => Object.assign([0, 1, 2, 3, 4, 5, 6].filter((g) => inBlock(g, b)), { block: b })), limit);
+  const w = find(WEEKENDS, 0.1) || (days >= 3 * PATTERN_DAYS ? find(BLOCKS, 0.05) : null);
+  const week = w && levels(values, (i) => inBlock(weekdays[i], w.candidate.block), w.keep);
+
+  let part = null;
+  if (days >= 3 * PATTERN_DAYS) {
+    const parts = dates.map(partOf), monthMean = new Map([...new Set(dates.map(monthOf))].map((m) => [m, mean(values.filter((_, i) => monthOf(dates[i]) === m))]));
+    const level = values.map((v, i) => v / (monthMean.get(monthOf(dates[i])) || 1)); // so that an expensive month does not count as a pattern
+    const p = standsOut(level, parts, 3, [[0], [1], [2]], 0.05);
+    part = p && levels(values, (i) => parts[i] === p.candidate[0], p.keep);
+    if (part) part = { index: p.candidate[0], ...part };
+  }
+  return { state: "done", from, days, averages, week: week && { ...w.candidate.block, ...week }, part };
+}
+const close = (a, b) => (!a && !b) || (!!a && !!b && a.start === b.start && a.length === b.length && a.index === b.index && Math.max(a.weight, b.weight) / Math.min(a.weight, b.weight) < 1.25);
+export const fitsPlan = (plan, pattern) => close(plan?.week, pattern.week) && close(plan?.part, pattern.part);
+export const planFrom = ({ week, part }, month) => ({
+  since: month,
+  week: week && { start: week.start, length: week.length, weight: week.weight },
+  part: part && { index: part.index, weight: part.weight },
+});
+// The part of a month's budget that is planned to be spent by the end of each day. Entry 0 is the start of the month.
+export function plannedShares(s, m) {
+  const n = daysIn(m), plan = s.plan && m >= s.plan.since ? s.plan : null;
+  const weights = Array.from({ length: n }, (_, i) => {
+    const date = `${m}-${String(i + 1).padStart(2, "0")}`;
+    return (plan?.week && inBlock(weekdayOf(date), plan.week) ? plan.week.weight : 1) * (plan?.part && partOf(date) === plan.part.index ? plan.part.weight : 1);
+  });
+  const total = weights.reduce((a, w) => a + w, 0), out = [0];
+  weights.reduce((sum, w) => { out.push((sum + w) / total); return sum + w; }, 0);
+  return out;
+}
+
 // ---- Learning categories ----
 const words = (text) => text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f']/g, "").split(/[^a-z0-9]+/).filter(Boolean);
 // Shops and words known from the start. What you choose yourself always counts more.
@@ -327,6 +432,8 @@ export function cleanSettings(data) {
   s.rateAuto = data.rateAuto !== false;
   if (isDate(data.rateDate)) s.rateDate = data.rateDate;
   if (isObject(data.rateByMonth)) for (const [m, r] of Object.entries(data.rateByMonth)) if (isDate(m + "-01") && Number.isFinite(r) && r > 0) s.rateByMonth[m] = r;
+  s.plan = cleanPlan(data.plan);
+  if (Number.isInteger(data.planAsked) && data.planAsked > 0) s.planAsked = data.planAsked;
   if (isObject(data.cover)) for (const [m, a] of Object.entries(data.cover)) if (isDate(m + "-01") && positive(a)) s.cover[m] = cents(a);
   if (Array.isArray(data.regular)) s.regular = data.regular.map(cleanRegular).filter(Boolean);
   if (Array.isArray(data.trips)) s.trips = data.trips.map(cleanTrip).filter(Boolean);
@@ -336,6 +443,13 @@ export function cleanSettings(data) {
 }
 
 const positive = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
+function cleanPlan(p) {
+  if (!isObject(p) || !isDate(p.since + "-01")) return null;
+  const whole = (n, low, high) => Number.isInteger(n) && n >= low && n <= high, weight = (n) => positive(n) && n <= 4;
+  const week = isObject(p.week) && whole(p.week.start, 0, 6) && whole(p.week.length, 1, 6) && weight(p.week.weight) ? { start: p.week.start, length: p.week.length, weight: p.week.weight } : null;
+  const part = isObject(p.part) && whole(p.part.index, 0, 2) && weight(p.part.weight) ? { index: p.part.index, weight: p.part.weight } : null;
+  return week || part ? { since: p.since, week, part } : null;
+}
 function cleanRegular(c) {
   if (!isObject(c) || !c.id || !String(c.name || "").trim() || !positive(c.amount) || !isDate(c.start)) return null;
   return {

@@ -2,7 +2,7 @@ import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
   isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
   makeBackup, readBackup, toCsv, rateFor, applyLiveRate, readRate, remindersFile,
-  ownShare, regularCost, forecast, scholarshipSummary, firstScholarship, coverOffer, owedToYou, personKey, equalPart, guessCategory, searchExpenses, mondayOf, weekReview, addDays,
+  ownShare, regularCost, forecast, scholarshipSummary, firstScholarship, coverOffer, spendingPattern, fitsPlan, planFrom, plannedShares, owedToYou, personKey, equalPart, guessCategory, searchExpenses, mondayOf, weekReview, addDays,
 } from "./logic.js";
 
 const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
@@ -100,6 +100,51 @@ function widget(label, value, hint, cls, mark, open) {
   if (open) { b.type = "button"; b.addEventListener("click", () => show(open)); }
   return b;
 }
+// One bar per weekday, Monday first. `day` gives each bar's value, short name, spoken text and whether it is marked.
+function weekBars(host, days) {
+  const top = Math.max(...days.map((d) => d.value), 1);
+  host.replaceChildren(...days.map((d) => {
+    const bar = el("i", d.value ? "" : "none");
+    bar.style.height = (d.value / top) * 74 + "px";
+    const column = el("div", d.marked ? "today" : "", el("div", "col", d.value ? Math.round(d.value).toLocaleString("en-AU") : null, bar), d.name);
+    column.setAttribute("role", "img");
+    column.setAttribute("aria-label", d.spoken);
+    return column;
+  }));
+}
+// ---------- spending pattern ----------
+const weekdayName = (n, style = "long") => dateText(addDays("2027-01-04", n % 7), { weekday: style }); // 4 January 2027 is a Monday
+const blockName = (b) => (b.length === 1 ? `on ${weekdayName(b.start)}s` : b.length === 2 ? `on ${weekdayName(b.start)}s and ${weekdayName(b.start + 1)}s` : `from ${weekdayName(b.start)} to ${weekdayName(b.start + b.length - 1)}`);
+const PARTS = ["in the first ten days of the month", "from the 11th to the 20th", "from the 21st to the end of the month"];
+const describe = (p) => [p.week && `about ${money(p.week.high)} a day ${blockName(p.week)} and ${money(p.week.low)} on other days`, p.part && `about ${money(p.part.high)} a day ${PARTS[p.part.index]} and ${money(p.part.low)} in the rest of it`].filter(Boolean).join(". You also spend ");
+function setPlan(plan, asked, text) {
+  const s = state.settings, before = [s.plan, s.planAsked];
+  const put = ([p, a]) => { s.plan = p; s.planAsked = a; const saved = save(); render(); return saved; };
+  if (put([plan, asked]) && text) toast(text, () => { if (state.settings === s) put(before); });
+}
+// Asks once per check: every four weeks, and only if the result would change the line. The very first check also says if there is no pattern.
+function renderPlanHint(isNow, today) {
+  const s = state.settings, p = isNow ? spendingPattern(s, state.expenses, today) : null, found = p && (p.week || p.part);
+  const ask = p?.state === "done" && p.days > s.planAsked && (found ? !fitsPlan(s.plan, p) : !s.planAsked);
+  $("planHint").hidden = !ask;
+  if (!ask) return;
+  const button = (text, act) => { const b = el("button", null, text); b.type = "button"; b.addEventListener("click", act); return b; };
+  $("planHint").replaceChildren(...(found
+    ? [`In ${p.days} days you spent ${describe(p)}. Should the planned line follow this? Your budget for the month stays the same.`, el("br"),
+      button("Adjust the line", () => setPlan(planFrom(p, month), p.days, "The planned line follows your pattern")), button(s.plan ? "Keep it as it is" : "Keep it even", () => setPlan(s.plan, p.days))]
+    : [`Your first ${p.days} days show no clear spending pattern, so the planned line stays even. The app checks again every four weeks.`, el("br"), button("OK", () => setPlan(s.plan, p.days))]));
+}
+function renderPattern(today) {
+  const s = state.settings, p = spendingPattern(s, state.expenses, today), done = p.state === "done", found = done && (p.week || p.part), fits = done && fitsPlan(s.plan, p);
+  $("patternDays").hidden = !done;
+  if (done) weekBars($("patternDays"), p.averages.map((value, i) => ({ value, name: weekdayName(i, "short"), spoken: `${weekdayName(i)}: ${money(value)} on average`, marked: !!p.week && (i - p.week.start + 7) % 7 < p.week.length })));
+  $("patternText").textContent = !done ? `The app compares your weekdays once it has four weeks of expenses. ${state.expenses.length ? `Ready in ${plural(p.days, "day")}.` : ""}`
+    : `${found ? `Average per weekday over ${p.days} days. You spend ${describe(p)}.` : `Average per weekday over ${p.days} days. The differences are too small or too irregular to call a pattern.`} Very expensive single days count less. ${s.plan ? "The planned line follows your pattern." : "The planned line is even."}`;
+  const adjust = found && !fits;
+  $("patternButton").hidden = !adjust && !s.plan;
+  $("patternButton").textContent = adjust ? "Adjust the planned line" : "Back to an even line";
+  $("patternButton").onclick = () => (adjust ? setPlan(planFrom(p, monthOf(today)), p.days, "The planned line follows your pattern") : setPlan(null, done ? p.days : s.planAsked, "The planned line is even again"));
+}
 const compareWeek = (w) => {
   const diff = w.total - w.before, than = w.running ? "by this day last week" : "the week before";
   if (!w.before) return ["", w.running ? "Nothing spent by this day last week" : "Nothing spent the week before"];
@@ -117,7 +162,7 @@ function weekWidget(today) {
 function renderWeek() {
   const today = todayDate(), current = mondayOf(today);
   week ??= current;
-  const w = weekReview(state.expenses, week, today), [cls, text] = compareWeek(w), top = Math.max(...w.days, 1);
+  const w = weekReview(state.expenses, week, today), [cls, text] = compareWeek(w);
   $("weekTitle").textContent = week === current ? "This week" : week === addDays(current, -7) ? "Last week" : "Week";
   $("weekDates").textContent = `${dateText(week, { day: "numeric", month: "long" })} to ${dateText(w.end, { day: "numeric", month: "long" })}`;
   $("weekTotal").textContent = money(w.total);
@@ -125,18 +170,15 @@ function renderWeek() {
   $("weekCompare").className = cls;
   $("weekNext").disabled = week >= current;
   $("weekBack").disabled = !state.expenses.some((e) => e.date < week);
-  $("weekDays").replaceChildren(...w.days.map((v, i) => {
-    const date = addDays(week, i), bar = el("i", v ? "" : "none");
-    bar.style.height = (v / top) * 74 + "px";
-    const day = el("div", date === today ? "today" : "", el("div", "col", v ? Math.round(v).toLocaleString("en-AU") : null, bar), dateText(date, { weekday: "short" }));
-    day.setAttribute("role", "img");
-    day.setAttribute("aria-label", `${fmtDate(date)}: ${money(v)}`);
-    return day;
+  weekBars($("weekDays"), w.days.map((value, i) => {
+    const date = addDays(week, i);
+    return { value, name: dateText(date, { weekday: "short" }), spoken: `${fmtDate(date)}: ${money(value)}`, marked: date === today };
   }));
   $("weekCategories").replaceChildren(...(w.categories.length ? w.categories.map((c) => el("div", "row", categoryTile(c.category),
     el("span", "what", c.category, w.before ? el("small", null, `${money(c.before)} ${w.running ? "by this day last week" : "the week before"}`) : null), el("span", "amt", money(c.amount, 2)))) : [el("p", "empty", "No expenses in this week.")]));
   $("weekLargest").hidden = !w.largest.length;
   $("weekLargest").replaceChildren(el("h2", null, "Largest expenses"), el("div", "group", ...w.largest.map(expenseRow)));
+  renderPattern(today);
 }
 // Over budget: offer the scholarship savings. Covered: say so, and let it be taken back.
 function renderCover(c, today) {
@@ -184,13 +226,13 @@ function ring(share) {
   return s;
 }
 
-// Line: money left per day. Dotted: the same budget spent evenly.
+// Line: money left per day. Dotted: the planned line, even or following your pattern.
 function drawChart(c, days, lastDay, subText) {
   const host = $("chart"), w = host.clientWidth, h = 150, points = balanceByDay(state.settings, state.expenses, month, lastDay);
   const top = Math.max(c.free, 0), bottom = Math.min(0, ...points), span = top - bottom || 1;
   const x = (d) => 20 + (d / days) * (w - 40), y = (v) => 8 + ((top - v) / span) * (h - 16);
   const s = svg("svg", { viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": `Money left over the month. ${$("leftLabel").textContent} ${$("left").textContent}. ${subText}` });
-  if (c.free > 0) s.append(svg("path", { class: "pace", d: `M${x(0)} ${y(c.free)}L${x(days)} ${y(0)}` }));
+  if (c.free > 0) s.append(svg("path", { class: "pace", d: "M" + plannedShares(state.settings, month).map((part, d) => `${x(d).toFixed(1)} ${y(c.free * (1 - part)).toFixed(1)}`).join("L") }));
   if (lastDay > 0) {
     s.append(svg("path", { class: "line", d: "M" + points.map((v, d) => `${x(d).toFixed(1)} ${y(v).toFixed(1)}`).join("L") }));
     const cursor = svg("path", { class: "cursor", d: "" }), dot = svg("circle", { class: "dot", r: 7, cx: x(lastDay), cy: y(points[lastDay]) });
@@ -227,7 +269,7 @@ function renderMonth() {
   $("leftSub").textContent = sub;
   const lastDay = isNow ? dayNow : month < current ? days : Math.max(0, ...mine.filter((e) => e.pot === "budget").map((e) => Number(e.date.slice(8))));
   drawChart(c, days, lastDay, sub);
-  const ahead = c.free > 0 && isNow ? (c.free * dayNow) / days - c.spent : null;
+  const ahead = c.free > 0 && isNow ? c.free * plannedShares(s, month)[dayNow] - c.spent : null;
   // Green while the month is on plan, red below plan or over budget. A month that has not started has no colour.
   const bad = over || (isNow ? ahead < 0 : c.covered > 0);
   $("chart").className = bad ? "bad" : month > current ? "" : "good";
@@ -239,6 +281,7 @@ function renderMonth() {
   $("monthPick").scrollLeft = on.offsetLeft - ($("monthPick").clientWidth - on.offsetWidth) / 2;
 
   renderCover(c, today);
+  renderPlanHint(isNow, today);
   renderBackupHint(today);
 
   // Tiles

@@ -185,6 +185,20 @@ const server = http.createServer((q, r) => {
   assert.deepStrictEqual(await saved(p2), await saved(page));
   await p2.setInputFiles("#file", backup); await p2.click("#confirmNo"); assert.deepStrictEqual(await saved(p2), await saved(page));
 
+  // Spending pattern: proposed after four weeks, changes the line only when accepted, can be undone and set back
+  const diary = JSON.parse(fs.readFileSync(backup, "utf8")), load = async (list) => { await p2.setInputFiles("#file", { name: "d.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ ...diary, settings: { ...diary.settings, stayStart: "2027-02-01", regular: [], cover: {}, plan: null, planAsked: 0 }, expenses: list })) }); await p2.click("#confirmYes"); await p2.locator("#hero").waitFor(); };
+  const days = (amount) => Array.from({ length: 47 }, (_, i) => ({ id: "d" + i, date: new Date(Date.UTC(2027, 1, 1 + i)).toISOString().slice(0, 10), amount: amount(i % 7) + ((i * 7) % 5), category: "Groceries", note: "", pot: "budget", ts: i }));
+  const planned = () => p2.locator("#chart .pace").getAttribute("d"), fits2 = async () => assert.ok(await p2.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await load(days((d) => (d > 4 ? 140 : 50))); const evenLine = await planned();
+  assert.match(await p2.innerText("#planHint"), /In 28 days you spent about A\$14\d a day on Saturdays and Sundays and A\$5\d on other days/); await fits2();
+  const shot2 = async (n) => { if (shots) { await p2.waitForTimeout(400); await p2.screenshot({ path: `${shots}/${n}.png` }); } };
+  await shot2("plan-ask"); await p2.click("#planHint button >> nth=0"); const newLine = await planned(); assert.notEqual(newLine, evenLine); assert.ok(await p2.isHidden("#planHint")); await shot2("plan-new");
+  await p2.click("#toast button"); assert.equal(await planned(), evenLine); await p2.click("#planHint button >> nth=1"); assert.ok(await p2.isHidden("#planHint")); assert.equal(await planned(), evenLine);
+  await p2.locator("#tiles button", { hasText: "This week" }).click(); await p2.click("#patternButton"); assert.match(await p2.innerText("#patternText"), /follows your pattern/); await fits2(); if (shots) await p2.screenshot({ path: `${shots}/pattern.png`, fullPage: true });
+  await p2.click("nav [data-view=month]"); assert.equal(await planned(), newLine); await p2.reload(); await p2.locator("#hero").waitFor(); assert.equal(await planned(), newLine);
+  await p2.locator("#tiles button", { hasText: "This week" }).click(); assert.equal(await p2.innerText("#patternButton"), "Back to an even line"); await p2.click("#patternButton"); assert.match(await p2.innerText("#patternText"), /line is even/);
+  await load(days(() => 50)); assert.match(await p2.innerText("#planHint"), /no clear spending pattern/); await p2.click("#planHint button"); assert.ok(await p2.isHidden("#planHint"));
+
   // Offline: server really gone
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.waitForFunction(() => navigator.serviceWorker.controller);

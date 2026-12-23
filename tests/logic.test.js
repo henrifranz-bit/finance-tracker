@@ -223,3 +223,41 @@ test("the scholarship arrives every three months and counts the full months only
   assert.deepEqual([x.count, x.euros, x.next.date, x.next.until, x.total, x.atEnd], [1, 240, "2027-04-15", "2027-06", 480, 960]);
   assert.deepEqual(list({ ...s, scholarship: null }), []);
 });
+
+// One expense a day from Monday 1 February 2027; `amount` gets the day's number and its weekday (Monday is 0).
+const diary = (days, amount) => Array.from({ length: days }, (_, i) => exp({ id: "d" + i, date: L.addDays("2027-02-01", i), amount: amount(i, i % 7) }));
+const stay = { ...base, stayStart: "2027-02-01", stayEnd: "2027-06-30" };
+const wobble = (i) => (i * 7) % 5;
+test("a spending pattern is looked for after four whole weeks", () => {
+  assert.deepEqual(L.spendingPattern(stay, [], "2027-02-20"), { state: "early", days: 28 });
+  const e = diary(40, (i, d) => (d > 4 ? 60 : 20) + wobble(i));
+  assert.deepEqual(L.spendingPattern(stay, e, "2027-02-28"), { state: "early", days: 1 });
+  const p = L.spendingPattern(stay, e, "2027-03-01");
+  assert.deepEqual([p.days, p.week.start, p.week.length, p.part], [28, 5, 2, null]);
+  assert.ok(p.week.weight > 1.8 && p.week.weight < 3.1, String(p.week.weight));
+  assert.deepEqual(L.spendingPattern(stay, e, "2027-03-12"), p); // stays the same until the next four weeks are complete
+});
+test("steady spending and one big purchase are not a pattern", () => {
+  const even = diary(28, (i) => 20 + wobble(i));
+  assert.equal(L.spendingPattern(stay, even, "2027-03-01").week, null);
+  assert.equal(L.spendingPattern(stay, [...even, exp({ date: "2027-02-13", amount: 900 })], "2027-03-01").week, null);
+  assert.equal(L.spendingPattern(stay, [exp({ date: "2027-02-01" })], "2027-03-05").week, null);
+  const trips = diary(28, (i, d) => (d > 4 ? 60 : 20)).map((e) => ({ ...e, pot: "trip" }));
+  assert.equal(L.spendingPattern(stay, [...even, ...trips], "2027-03-01").week, null);
+});
+test("a pattern within the month needs three months", () => {
+  const e = diary(112, (i) => (Number(L.addDays("2027-02-01", i).slice(8)) <= 10 ? 50 : 20) + wobble(i));
+  assert.equal(L.spendingPattern(stay, e, "2027-04-20").part, null);
+  const p = L.spendingPattern(stay, e, "2027-04-28");
+  assert.deepEqual([p.days, p.part.index, p.week], [84, 0, null]);
+});
+test("the planned line is even until a pattern is accepted, and never changes the month's total", () => {
+  const even = L.plannedShares(stay, "2027-03");
+  assert.equal(even.length, 32); assert.equal(even[0], 0); assert.ok(Math.abs(even[31] - 1) < 1e-9 && Math.abs(even[10] - 10 / 31) < 1e-9);
+  const plan = { since: "2027-03", week: { start: 5, length: 2, weight: 2 }, part: null }, s = { ...stay, plan };
+  const line = L.plannedShares(s, "2027-03"), day = (n) => line[n] - line[n - 1];
+  assert.ok(Math.abs(line[31] - 1) < 1e-9); assert.ok(Math.abs(day(6) / day(5) - 2) < 1e-9 && Math.abs(day(7) / day(8) - 2) < 1e-9); // 6 and 7 March are a weekend
+  assert.deepEqual(L.plannedShares(s, "2027-02"), L.plannedShares(stay, "2027-02"));
+  assert.deepEqual(L.cleanSettings({ plan, planAsked: 28 }).plan, plan);
+  for (const bad of [{ ...plan, week: { ...plan.week, weight: -1 } }, { ...plan, since: "x" }, { ...plan, week: { ...plan.week, start: 9 } }, 5]) assert.equal(L.cleanSettings({ plan: bad }).plan, null);
+});

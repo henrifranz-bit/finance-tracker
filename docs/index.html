@@ -67,6 +67,7 @@
       <div id="monthPick" role="group" aria-label="Month"></div>
     </section>
     <p id="coverHint" class="notice" hidden></p>
+    <p id="planHint" class="notice calm" hidden></p>
     <p id="backupHint" class="notice" hidden></p>
     <div id="tiles"></div>
     <div id="owedHint" class="group" hidden></div>
@@ -95,9 +96,10 @@
     <p class="lead" id="weekDates"></p>
     <strong id="weekTotal"></strong>
     <p id="weekCompare"></p>
-    <div id="weekDays" class="group"></div>
+    <div id="weekDays" class="group bars"></div>
     <section><h2>By category</h2><div id="weekCategories" class="group"></div></section>
     <section id="weekLargest"></section>
+    <section><h2>Your spending pattern</h2><div id="patternDays" class="group bars"></div><p class="foot" id="patternText"></p><button type="button" class="button second" id="patternButton"></button></section>
   </main>
 
   <main id="v-trips" hidden>
