@@ -2,6 +2,7 @@ import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
   isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
   makeBackup, readBackup, toCsv, rateFor, applyLiveRate, readRate, remindersFile,
+  ownShare, regularCost, forecast, owedToYou, personKey, equalPart,
 } from "./logic.js";
 
 const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
@@ -13,6 +14,7 @@ const $ = (id) => document.getElementById(id);
 let state = { settings: emptySettings(), expenses: [], lastBackup: null };
 let view = "month";
 let month = null;
+const newId = (letter) => letter + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 // ---------- small helpers ----------
 const todayDate = () => preview?.today || localToday();
@@ -97,6 +99,19 @@ function widget(label, value, hint, cls, mark, open) {
   if (open) { b.type = "button"; b.addEventListener("click", () => show(open)); }
   return b;
 }
+function forecastWidget(today) {
+  const s = state.settings, f = forecast(s, state.expenses, today), end = dateText(s.stayEnd, { day: "numeric", month: "long" });
+  const [title, hint, cls] = f.state === "before" ? ["Starts with your stay", "After your first week, this shows whether the money lasts.", ""]
+    : f.state === "early" ? [`Ready in ${plural(f.days, "day")}`, "It needs one week of expenses.", ""]
+    : f.state === "after" ? [f.left < 0 ? `${money(-f.left)} short` : `${money(f.left)} left over`, "Your stay is over.", f.left < 0 ? "bad" : "good"]
+    : f.left < 0 ? [f.short <= today ? "Already over budget" : `Runs out around ${dateText(f.short, { day: "numeric", month: "long" })}`, `At ${money(f.pace)} a day, ${money(-f.left)} are missing by ${end}.`, "bad"]
+    : f.short ? [`Tight around ${dateText(f.short, { day: "numeric", month: "long" })}`, `At ${money(f.pace)} a day it recovers later, with ${money(f.left)} left on ${end}.`, "bad"]
+    : ["The money lasts", `At ${money(f.pace)} a day, about ${money(f.left)} are left on ${end}.`, "good"];
+  const w = widget("Semester forecast", title, hint, "");
+  w.classList.add("span");
+  if (cls) w.querySelector("b").className = cls;
+  return w;
+}
 function ring(share) {
   const r = 15.5, around = 2 * Math.PI * r, part = Math.max(0, Math.min(1, share)) * around;
   const s = svg("svg", { class: "ring", viewBox: "0 0 36 36", "aria-hidden": "true" }, svg("circle", { class: "t", cx: 18, cy: 18, r }));
@@ -162,10 +177,19 @@ function renderMonth() {
   const [cls, when] = next ? dueText(next, today) : ["", due.length ? "Everything is paid" : "Add rent under Settings"];
   $("tiles").replaceChildren(
     widget("Next payment", next ? money(next.amount) : "None", next ? `${next.key === "tuition" ? "Tuition" : "Rent"} ${when}` : when, cls, null, "payments"),
-    widget("Trip savings", money(t.left), `left of ${money(t.total)}`, "", ring(t.total ? t.left / t.total : 0)),
+    widget("Trip savings", money(t.left), `left of ${money(t.total)}`, "", ring(t.total ? t.left / t.total : 0), "trips"),
     widget("Paid", `${paid} of ${due.length}`, `${money(due.reduce((a, p) => a + (p.paid ? 0 : p.amount), 0))} still to pay`, "", ring(due.length ? paid / due.length : 0), "payments"),
     widget("Spent", money(c.spent), c.free > 0 ? `${Math.round((c.spent / c.free) * 100)}% of ${money(c.free)}` : "No budget this month", "", ring(c.free > 0 ? c.spent / c.free : 0), "expenses"),
+    forecastWidget(today),
   );
+  const owed = owedToYou(state.expenses);
+  $("owedHint").hidden = !owed.length;
+  if (owed.length) {
+    const b = el("button", "row", el("span", "tile", icon("users")), el("span", "what", "Owed to you", el("small", null, owed.map((p) => p.name).join(", "))), el("span", "amt", money(owed.reduce((a, p) => a + p.amount, 0), 2)));
+    b.type = "button";
+    b.addEventListener("click", () => show("expenses"));
+    $("owedHint").replaceChildren(b);
+  }
 
   const cats = byCategory(state.expenses, month);
   $("byCategory").replaceChildren(...(cats.length ? cats.map((k) => el("div", "row", categoryTile(k.category), el("div", "what", el("div", "line", el("span", null, k.category), el("span", "amt", money(k.amount, 2))), meter(k.amount / cats[0].amount)))) : [el("p", "empty", "Your spending by category appears here.")]));
@@ -190,6 +214,7 @@ function renderMonth() {
   const rows = [ledgerRow("Parents", money(s.parents * rateFor(s, month)), euro(s.parents)), ledgerRow("Scholarship", money(s.scholarship * rateFor(s, month)), euro(s.scholarship))];
   if (s.rentFromBudget) rows.push(ledgerRow("Rent", money(-c.rent), rentHint));
   if (s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition", money(-c.tuition), "Due " + fmtDate(s.tuitionDate)));
+  if (c.regular) rows.push(ledgerRow("Regular costs", money(-c.regular), s.regular.filter((k) => regularCost(s, k, month)).map((k) => k.name).join(", ")));
   rows.push(ledgerRow("For living", money(c.free), `At A$${rateFor(s, month)} for €1`, "sum"));
   if (!s.rentFromBudget && c.rent) rows.push(ledgerRow("Rent, paid separately", money(c.rent), rentHint));
   if (!s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition, paid separately", money(c.tuition), "Due " + fmtDate(s.tuitionDate)));
@@ -244,16 +269,126 @@ function renderPayments() {
   const part = (title, list) => (list.length ? [el("section", null, el("h2", null, title), el("div", "group", ...list.map((p) => paymentRow(p, today))))] : []);
   $("reminders").hidden = !open.length;
   $("payments").replaceChildren(...part("To pay", open), ...part("Paid", paid));
+
+  const every = { week: "every week", fortnight: "every two weeks", month: "every month" }, costs = state.settings.regular;
+  $("regular").replaceChildren(...costs.map((k) => {
+    const ended = k.end && k.end < today, amount = k.currency === "EUR" ? "€" + k.amount.toFixed(2) : money(k.amount, 2);
+    return rowButton(icon("repeat"), k.name, ended ? `ended on ${fmtDate(k.end)}` : every[k.every] + (k.end ? `, until ${fmtDate(k.end)}` : ""), amount, () => editRegular(k));
+  }), addRow("Add a regular cost", () => editRegular()));
+  $("regularNote").textContent = costs.length ? "Taken off each month's budget from its first day." : "For example a phone plan, the gym or streaming. The app takes them off each month's budget by itself.";
+}
+function rowButton(mark, title, hint, amount, open) {
+  const b = el("button", "row", el("span", "tile", mark), el("span", "what", title, hint ? el("small", null, hint) : null), amount ? el("span", "amt", amount) : null);
+  b.type = "button";
+  b.addEventListener("click", open);
+  return b;
+}
+function addRow(title, open) {
+  const b = rowButton(icon("plus"), title, "", "", open);
+  b.classList.add("addrow");
+  return b;
+}
+
+// ---------- small form for regular costs and trips ----------
+// fields: [key, label, type, options]. `check` returns the finished record or a text that says what is wrong.
+function editRecord({ title, fields, values, note, isNew, check, store, remove }) {
+  const inputs = {};
+  $("recordTitle").textContent = title;
+  $("recordNote").textContent = note || "";
+  $("recordError").textContent = "";
+  $("recordDelete").hidden = isNew;
+  $("recordFields").replaceChildren(...fields.map(([k, label, type, options]) => {
+    const input = inputs[k] = el(type === "select" ? "select" : "input", type === "text" ? "long" : "");
+    if (type === "select") input.append(...options.map(([v, text]) => { const o = el("option", null, text); o.value = v; return o; }));
+    else input.type = type === "date" ? "date" : "text";
+    if (type === "num") input.inputMode = "decimal";
+    if (type === "text") { input.maxLength = 40; input.placeholder = options || ""; }
+    input.id = "r-" + k;
+    input.addEventListener("input", () => { $("recordError").textContent = ""; });
+    input.value = values[k] ?? "";
+    return el("label", "field", el("span", "what", label), input);
+  }));
+  $("record").querySelector("form").onsubmit = (ev) => {
+    ev.preventDefault();
+    const result = check(Object.fromEntries(Object.entries(inputs).map(([k, x]) => [k, x.value.trim()])));
+    if (typeof result === "string") { $("recordError").textContent = result; return; }
+    store(result);
+    finish();
+  };
+  $("recordDelete").onclick = () => { remove(); finish(); };
+  const finish = () => { $("record").close(); save(); render(); };
+  $("record").showModal();
+}
+const replaceIn = (list, item) => (list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item]);
+
+function editRegular(cost) {
+  const s = state.settings, today = todayDate();
+  editRecord({
+    title: cost ? "Edit regular cost" : "Add a regular cost", isNew: !cost,
+    note: cost ? "To stop it, enter a last day. Deleting also removes it from past months." : "",
+    fields: [["name", "Name", "text", "Phone plan"], ["amount", "Amount", "num"], ["currency", "Currency", "select", [["AUD", "A$"], ["EUR", "€"]]],
+      ["every", "How often", "select", [["month", "Every month"], ["fortnight", "Every 2 weeks"], ["week", "Every week"]]], ["start", "First payment", "date"], ["end", "Last day (optional)", "date"]],
+    values: cost || { currency: "AUD", every: "month", start: today > s.stayStart ? today : s.stayStart },
+    check: (v) => {
+      const amount = parseNumber(v.amount);
+      if (!v.name) return "Enter a name.";
+      if (!(amount > 0)) return "Enter an amount above zero.";
+      if (!isDate(v.start)) return "Pick the day of the first payment.";
+      if (v.end && v.end < v.start) return "The last day has to be after the first payment.";
+      return { ...v, id: cost ? cost.id : newId("r"), amount, end: v.end || null };
+    },
+    store: (r) => { s.regular = replaceIn(s.regular, r); },
+    remove: () => { s.regular = s.regular.filter((x) => x.id !== cost.id); },
+  });
+}
+
+// ---------- trips ----------
+const tripDates = (t) => (t.start ? dateText(t.start, { day: "numeric", month: "short" }) + (t.end && t.end !== t.start ? " to " + dateText(t.end, { day: "numeric", month: "short" }) : "") : "");
+function renderTrips() {
+  const s = state.settings, t = tripSummary(s, state.expenses);
+  $("tripTotals").replaceChildren(
+    ledgerRow("Saved", money(t.total), `${euro(s.tripSavings)} at A$${s.rate}`), ledgerRow("Used", money(-t.used)), ledgerRow("Left", money(t.left), null, "sum"),
+    ...(t.trips.length ? [ledgerRow(t.unplanned < 0 ? "Planned too much" : "Not planned yet", money(Math.abs(t.unplanned)), t.unplanned < 0 ? "Your trips need more than you saved" : "Free for another trip")] : []));
+  $("trips").replaceChildren(...t.trips.map((x) => {
+    const over = x.used > x.budget, bar = meter(x.used / x.budget);
+    if (over) bar.firstChild.style.background = "var(--crit)";
+    const b = el("button", "row", el("div", "what", el("div", "line", el("span", null, x.name), el("span", "amt", `${money(x.used)} of ${money(x.budget)}`)), bar,
+      el("small", over ? "late" : "", [tripDates(x), over ? `${money(x.used - x.budget)} over` : `${money(x.budget - x.used)} left`].filter(Boolean).join(", "))));
+    b.type = "button";
+    b.addEventListener("click", () => editTrip(s.trips.find((y) => y.id === x.id)));
+    return b;
+  }), addRow("Plan a trip", () => editTrip()));
+  const spent = newestFirst(state.expenses.filter((e) => e.pot === "trip"));
+  $("otherTrips").hidden = !spent.length;
+  if (spent.length) $("otherTrips").replaceChildren(el("h2", null, "Trip expenses"), el("div", "group", ...spent.map(expenseRow)));
+}
+function editTrip(trip) {
+  const s = state.settings;
+  editRecord({
+    title: trip ? "Edit trip" : "Plan a trip", isNew: !trip,
+    note: trip ? "If you delete the trip, its expenses stay in your trip savings." : "The budget is set aside from your trip savings.",
+    fields: [["name", "Name", "text", "Melbourne"], ["budget", "Budget (A$)", "num"], ["start", "From (optional)", "date"], ["end", "To (optional)", "date"]],
+    values: trip || {},
+    check: (v) => {
+      const budget = parseNumber(v.budget);
+      if (!v.name) return "Enter a name.";
+      if (!(budget > 0)) return "Enter a budget above zero.";
+      if (v.start && v.end && v.end < v.start) return "The trip has to end after it starts.";
+      return { id: trip ? trip.id : newId("t"), name: v.name, budget, start: v.start || null, end: v.end || null };
+    },
+    store: (r) => { s.trips = replaceIn(s.trips, r); },
+    remove: () => { s.trips = s.trips.filter((x) => x.id !== trip.id); },
+  });
 }
 
 // ---------- expenses ----------
 const newestFirst = (list) => [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.ts - a.ts));
 function expenseRow(e) {
   const b = el("button", "row", categoryTile(e.category),
-    el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot === "trip" && "from trip savings"].filter(Boolean).join(", "))),
-    el("span", "amt", money(e.amount, 2)));
+    el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot === "trip" && (state.settings.trips.find((t) => t.id === e.trip)?.name || "from trip savings"), e.eur && "€" + e.eur.toFixed(2), e.split && `your share of ${money(e.amount, 2)}`].filter(Boolean).join(", "))),
+    el("span", "amt", money(ownShare(e), 2)));
   b.type = "button";
-  b.setAttribute("aria-label", `Edit ${e.note || e.category}, ${money(e.amount, 2)}, ${fmtDate(e.date)}`);
+  b.setAttribute("aria-label", `Edit ${e.note || e.category}, ${money(ownShare(e), 2)}, ${fmtDate(e.date)}`);
   b.addEventListener("click", () => openSheet(e));
   return b;
 }
@@ -261,20 +396,85 @@ function renderExpenses() {
   const stay = months(state.settings), groups = new Map(), out = [];
   for (const e of newestFirst(state.expenses)) groups.set(monthOf(e.date), [...(groups.get(monthOf(e.date)) || []), e]);
   for (const [m, list] of groups) {
-    out.push(el("div", "day", el("h2", null, fmtMonth(m)), el("span", null, money(list.reduce((a, e) => a + e.amount, 0), 2))));
+    out.push(el("div", "day", el("h2", null, fmtMonth(m)), el("span", null, money(list.reduce((a, e) => a + ownShare(e), 0), 2))));
     if (!stay.includes(m) && list.some((e) => e.pot === "budget")) out.push(el("p", "foot", "Outside your stay, so not counted in any monthly budget."));
     out.push(el("div", "group", ...list.map(expenseRow)));
   }
   if (!out.length) out.push(el("p", "lead", "Nothing logged yet. Tap the plus button to add your first expense."));
   $("expenses").replaceChildren(...out);
+
+  const owed = owedToYou(state.expenses);
+  $("owed").hidden = !owed.length;
+  $("owed").replaceChildren(el("h2", null, "Owed to you"), el("div", "group", ...owed.map((p) => {
+    const box = el("input");
+    box.type = "checkbox";
+    box.addEventListener("change", () => settle(p));
+    return el("label", "row", box, el("span", "what", p.name, el("small", null, `for ${plural(p.count, "expense")}`)), el("span", "amt", money(p.amount, 2)));
+  })), el("p", "foot", "Tick a person once they have paid you back."));
+}
+function settle(person) {
+  const before = state.expenses, k = personKey(person.name);
+  state.expenses = before.map((e) => (e.split ? { ...e, split: e.split.map((p) => (personKey(p.name) === k ? { ...p, settled: true } : p)) } : e));
+  const settled = state.expenses, saved = save();
+  render();
+  // Undo only if nothing else changed since.
+  if (saved) toast(`${person.name} paid back ${money(person.amount, 2)}`, () => { if (state.expenses === settled) { state.expenses = before; save(); render(); } });
 }
 
 // ---------- add and edit sheet ----------
-let editing = null, typed = "", category = CATEGORIES[0];
+let editing = null, typed = "", category = CATEGORIES[0], currency = "AUD", split = [], splitByHand = false;
 
+// An edited expense keeps the rate it was entered with.
+const sheetRate = () => editing?.rate || rateFor(state.settings, isDate($("e-date").value) ? monthOf($("e-date").value) : monthOf(todayDate()));
+const sheetAmount = () => Math.round(Number(typed) * (currency === "EUR" ? sheetRate() : 1) * 100) / 100;
 function showAmount() {
-  $("amount").textContent = "A$" + (typed || "0");
+  $("amount").textContent = (currency === "EUR" ? "€" : "A$") + (typed || "0");
   $("amount").classList.toggle("zero", !Number(typed));
+  $("converted").textContent = currency === "EUR" ? `${money(sheetAmount(), 2)} at A$${sheetRate()} for €1` : "";
+  for (const b of $("currency").children) b.setAttribute("aria-pressed", String(b.dataset.currency === currency));
+  if (!splitByHand) for (const p of split) p.amount = equalPart(sheetAmount(), split.length);
+  showSplit();
+}
+const splitTotal = () => split.reduce((sum, p) => sum + (p.amount || 0), 0);
+function showSplit() {
+  $("splitOpen").lastElementChild.textContent = split.length ? `Yours: ${money(sheetAmount() - splitTotal(), 2)}` : "Split";
+  if ($("splitPanel").hidden) return;
+  $("splitRows").hidden = !split.length;
+  $("splitRows").replaceChildren(...split.map((p) => {
+    const input = el("input"), box = el("input");
+    input.type = "text";
+    input.inputMode = "decimal";
+    input.value = p.amount ? p.amount.toFixed(2) : "";
+    input.setAttribute("aria-label", `${p.name} owes, in A$`);
+    input.addEventListener("change", () => { p.amount = Math.round((parseNumber(input.value) || 0) * 100) / 100; splitByHand = true; showSplit(); });
+    box.type = "checkbox";
+    box.checked = p.settled;
+    box.setAttribute("aria-label", `${p.name} has paid you back`);
+    box.addEventListener("change", () => { p.settled = box.checked; });
+    return el("div", "row", box, el("span", "what", p.name, el("small", null, "tick if paid back")), input);
+  }), el("div", "field", el("span", "what", "Your share"), el("span", "amt", money(sheetAmount() - splitTotal(), 2))));
+}
+function openSplit(open) {
+  $("splitPanel").hidden = !open;
+  $("keys").hidden = open;
+  $("cats").hidden = open;
+  $("splitOpen").setAttribute("aria-expanded", String(open));
+  showSplit();
+}
+function readSplitNames() {
+  const old = split, names = new Map();
+  for (const n of $("splitNames").value.split(/[,;\n]/)) if (n.trim()) names.set(personKey(n), n.trim().slice(0, 40));
+  split = [...names].map(([k, name]) => ({ name, amount: 0, settled: false, ...old.find((p) => personKey(p.name) === k) }));
+  if (split.length !== old.length) splitByHand = false;
+  showAmount();
+}
+function fillPots() {
+  $("e-pot").replaceChildren(...[["budget", "Monthly budget"], ["trip", "Trip savings"], ...state.settings.trips.map((t) => ["trip:" + t.id, t.name])].map(([v, text]) => { const o = el("option", null, text); o.value = v; return o; }));
+}
+// The trip that is on at the chosen date, otherwise the trip savings in general.
+function tripPot() {
+  const d = $("e-date").value, t = state.settings.trips.find((x) => x.start && d >= x.start && d <= (x.end || x.start));
+  return t ? "trip:" + t.id : "trip";
 }
 function pressKey(k) {
   if (k === "back") typed = typed.slice(0, -1);
@@ -290,7 +490,7 @@ function chooseCategory(c, setPot = true) {
     b.setAttribute("aria-checked", String(on));
     b.tabIndex = on ? 0 : -1;
   }
-  if (setPot) { $("e-pot").value = c === "Trip" ? "trip" : "budget"; sheetMessage(); }
+  if (setPot) { $("e-pot").value = c === "Trip" ? tripPot() : "budget"; sheetMessage(); }
 }
 function sheetMessage(error) {
   const d = $("e-date").value, s = state.settings;
@@ -300,14 +500,23 @@ function sheetMessage(error) {
 }
 function openSheet(expense) {
   editing = expense || null;
-  typed = expense ? String(expense.amount) : "";
+  currency = expense?.eur ? "EUR" : "AUD";
+  typed = expense ? String(expense.eur || expense.amount) : "";
+  split = (expense?.split || []).map((p) => ({ ...p }));
+  splitByHand = split.length > 0 && split.some((p) => p.amount !== equalPart(expense.amount, split.length));
+  $("splitNames").value = split.map((p) => p.name).join(", ");
+  openSplit(false);
+  fillPots();
   $("sheetTitle").textContent = expense ? "Edit expense" : "Add expense";
   $("sheetSave").textContent = expense ? "Save changes" : "Add expense";
   $("sheetDelete").hidden = !expense;
   $("e-date").value = expense ? expense.date : todayDate();
   $("e-note").value = expense ? expense.note : "";
   chooseCategory(expense ? expense.category : CATEGORIES[0]);
-  if (expense) $("e-pot").value = expense.pot;
+  if (expense) {
+    $("e-pot").value = expense.trip ? "trip:" + expense.trip : expense.pot;
+    if (!$("e-pot").value) $("e-pot").value = "trip"; // its trip was deleted
+  }
   showAmount();
   sheetMessage();
   $("sheet").showModal();
@@ -315,13 +524,17 @@ function openSheet(expense) {
 }
 function saveSheet(ev) {
   ev.preventDefault();
-  const amount = Number(typed), date = $("e-date").value;
-  if (!(amount > 0)) return sheetMessage("Enter an amount above zero.");
+  const date = $("e-date").value, [pot, trip] = $("e-pot").value.split(":");
   if (!isDate(date)) return sheetMessage("Pick a date.");
+  const amount = sheetAmount();
+  if (!(amount > 0)) return sheetMessage("Enter an amount above zero.");
+  if (split.some((p) => !(p.amount > 0))) return sheetMessage("Enter what each person owes.");
+  if (splitTotal() > amount + 0.005) return sheetMessage("The parts add up to more than the amount.");
   const e = cleanExpense({
-    id: editing ? editing.id : "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    id: editing ? editing.id : newId("e"),
     ts: editing ? editing.ts : Date.now(),
-    date, amount, category, note: $("e-note").value.trim(), pot: $("e-pot").value,
+    date, amount, category, note: $("e-note").value.trim(), pot, trip, split,
+    ...(currency === "EUR" ? { eur: Number(typed), rate: sheetRate() } : {}),
   });
   state.expenses = [...state.expenses.filter((x) => x.id !== e.id), e];
   const saved = save();
@@ -492,11 +705,12 @@ function render() {
   $("app").hidden = !ready;
   if (!ready) return;
   $("setupForm").replaceChildren(); // it uses the same field ids as the Settings tab
-  for (const v of ["month", "expenses", "payments", "figures"]) $("v-" + v).hidden = v !== view;
-  document.querySelectorAll("nav [data-view]").forEach((b) => (b.dataset.view === view ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+  for (const v of ["month", "expenses", "payments", "trips", "figures"]) $("v-" + v).hidden = v !== view;
+  document.querySelectorAll("nav [data-view]").forEach((b) => (b.dataset.view === (view === "trips" ? "month" : view) ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
   if (view === "month") renderMonth();
   if (view === "expenses") renderExpenses();
   if (view === "payments") renderPayments();
+  if (view === "trips") renderTrips();
   if (view === "figures") {
     renderForm($("figuresForm"));
     $("lastBackup").textContent = state.lastBackup ? `Last backup: ${fmtDate(state.lastBackup)}` : "No backup saved yet.";
@@ -565,8 +779,14 @@ $("sheet").addEventListener("click", (ev) => { if (ev.target === $("sheet")) $("
 $("expForm").addEventListener("submit", saveSheet);
 $("sheetClose").addEventListener("click", () => $("sheet").close());
 $("sheetDelete").addEventListener("click", deleteExpense);
-$("e-date").addEventListener("change", () => sheetMessage());
+$("e-date").addEventListener("change", () => { sheetMessage(); showAmount(); });
 $("e-pot").addEventListener("change", () => sheetMessage());
+for (const b of $("currency").children) b.addEventListener("click", () => { currency = b.dataset.currency; sheetMessage(); showAmount(); });
+$("splitOpen").addEventListener("click", () => openSplit($("splitPanel").hidden));
+$("splitDone").addEventListener("click", () => openSplit(false));
+$("splitNames").addEventListener("change", readSplitNames);
+$("splitNames").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); ev.target.blur(); } });
+$("recordCancel").addEventListener("click", () => $("record").close());
 $("openAdd").addEventListener("click", () => openSheet());
 document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
 addEventListener("resize", () => { if (!settingUp && view === "month" && isSetUp(state.settings)) renderMonth(); });

@@ -99,6 +99,35 @@ const server = http.createServer((q, r) => {
   assert.equal(fs.readFileSync(await ics.path(), "utf8").match(/BEGIN:VEVENT/g).length, 3);
   await tab("figures");
 
+  // Regular cost: refused without a name, then taken off the month
+  const full = async (n) => { if (shots) { await page.waitForTimeout(400); await page.screenshot({ path: `${shots}/${n}.png`, fullPage: true }); } };
+  await tab("payments"); await page.click("#regular .addrow"); await page.click('#record button[type=submit]'); assert.match(await text("#recordError"), /name/);
+  await page.fill("#r-name", "Phone plan"); await page.fill("#r-amount", "30,00"); await shot("record"); await page.click('#record button[type=submit]');
+  assert.match(await text("#regular"), /Phone plan[^]*every month[^]*A\$30\.00/); await fits();
+  await tab("month"); assert.match(await text("#ledger"), /Regular costs\s+−A\$30\s+Phone plan/);
+  const left = async () => Number((await text("#left")).replace(/[^\d]/g, "")), before4 = await left();
+
+  // Split in three: only a third counts, and paying back can be undone
+  await page.click("#openAdd"); await page.keyboard.type("90"); await page.click("#splitOpen");
+  await page.fill("#splitNames", "Max, Lena"); await page.locator("#splitNames").blur();
+  assert.match(await text("#splitRows"), /Your share\s+A\$30\.00/); await shot("split");
+  await page.click("#splitDone"); assert.match(await text("#splitOpen"), /A\$30\.00/); await page.click("#sheetSave");
+  assert.equal(await left(), before4 - 30); assert.match(await text("#owedHint"), /Max, Lena\s+A\$60\.00/);
+  await tab("expenses"); await page.locator("#owed .row", { hasText: "Max" }).click(); assert.doesNotMatch(await text("#owed"), /Max/);
+  await page.click("#toast button"); assert.match(await text("#owed"), /Max/); await full("expenses-owed"); await fits();
+  await page.locator("#expenses .row", { hasText: "share of A$90.00" }).click(); await page.keyboard.press("Backspace"); await page.keyboard.press("Backspace"); await page.keyboard.type("60"); await page.click("#sheetSave");
+  assert.match(await text("#owed"), /A\$20\.00/);
+
+  // Trip with its own budget, paid in euros
+  await tab("month"); await page.locator("#tiles button", { hasText: "Trip savings" }).click(); await page.click("#trips .addrow");
+  await page.fill("#r-name", "Melbourne"); await page.fill("#r-budget", "80"); await page.fill("#r-start", "2027-03-18"); await page.fill("#r-end", "2027-03-21"); await page.click('#record button[type=submit]');
+  await page.click("#openAdd"); await page.click('#currency [data-currency="EUR"]'); await page.keyboard.type("50"); await page.click('#cats button:text-is("Trip")');
+  assert.match(await text("#converted"), /A\$90\.00 at A\$1\.8/); assert.equal(await page.locator("#e-pot option:checked").innerText(), "Melbourne"); await shot("euro");
+  await page.click("#sheetSave"); assert.match(await text("#trips"), /Melbourne\s+A\$90 of A\$80[^]*A\$10 over/); await full("trips"); await fits();
+  await page.locator("#otherTrips .row", { hasText: "€50.00" }).click(); assert.equal(await text("#amount"), "€50"); await page.click("#sheetClose");
+  await tab("month"); assert.match(await text("#tiles"), /Semester forecast/); await full("month-new"); await fits();
+  await tab("figures");
+
   // Backup, then restore on a second "phone"
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#exportBackup")]);
   const backup = await dl.path();

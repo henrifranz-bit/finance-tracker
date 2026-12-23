@@ -24,7 +24,8 @@ test("rent and tuition only reduce the budget when switched on", () => {
 test("trip expenses stay out of the monthly budget", () => {
   const e = [exp({ amount: 0.1 }), exp({ amount: 0.2 }), exp({ pot: "trip", amount: 50 }), exp({ date: "2027-04-01", amount: 7 })];
   assert.equal(L.monthSummary(base, e, "2027-03").spent, 0.3);
-  assert.deepEqual(L.tripSummary(base, e), { total: 200, used: 50, left: 150 });
+  const { total, used, left } = L.tripSummary(base, e);
+  assert.deepEqual([total, used, left], [200, 50, 150]);
 });
 test("spending exactly the budget is not over budget", () => {
   const s = { ...base, parents: 0.15, scholarship: 0 };
@@ -87,4 +88,62 @@ test("reminders cover open future payments only, with two alerts each", () => {
   assert.match(f, /UID:rent-2027-03-16@/); assert.match(f, /SUMMARY:Rent due: A\$600\r\n/);
   assert.ok(f.split("\r\n").every((l) => l.length <= 75));
   assert.equal(L.remindersFile(base, "2027-05-01"), null);
+});
+
+const cost = (o) => ({ id: "r", name: "Phone", amount: 30, currency: "AUD", every: "month", start: "2027-02-10", end: null, ...o });
+const counts = (o) => L.months(base).map((m) => L.chargesIn(base, cost(o), m));
+test("regular costs are charged on their days, inside the stay only", () => {
+  assert.deepEqual(counts({}), [1, 1, 1]);
+  assert.deepEqual(counts({ start: "2026-08-05" }), [1, 1, 1]);
+  assert.deepEqual(counts({ start: "2027-01-31" }), [1, 1, 1]);
+  assert.deepEqual(counts({ start: "2027-03-15", end: "2027-04-14" }), [0, 1, 0]);
+  assert.deepEqual(counts({ every: "week", start: "2027-03-01" }), [0, 5, 4]);
+  assert.deepEqual(counts({ every: "week", start: "2027-01-04" }), [2, 5, 4]);
+  assert.deepEqual(counts({ every: "fortnight", start: "2027-03-02" }), [0, 3, 2]);
+});
+test("regular costs lower the month's budget, in euros at the month's rate", () => {
+  const s = { ...base, regular: [cost(), cost({ currency: "EUR", amount: 10 })] };
+  assert.equal(L.monthSummary(s, [], "2027-03").regular, 50);
+  assert.equal(L.monthSummary(s, [], "2027-03").free, 2950);
+});
+test("only your share of a split expense counts", () => {
+  const e = exp({ amount: 90, split: [{ name: "Max", amount: 30, settled: false }, { name: "Lena", amount: 25, settled: true }] });
+  assert.equal(L.monthSummary(base, [e], "2027-03").spent, 35);
+  assert.equal(L.balanceByDay(base, [e], "2027-03", 5).at(-1), 2965);
+  assert.equal(L.byCategory([e], "2027-03")[0].amount, 35);
+  assert.equal(L.tripSummary(base, [{ ...e, pot: "trip" }]).used, 35);
+  assert.deepEqual(L.owedToYou([e, exp({ amount: 20, split: [{ name: "max ", amount: 10.1, settled: false }] })]), [{ name: "Max", amount: 40.1, count: 2 }]);
+});
+test("equal parts never add up to more than the amount", () => {
+  assert.equal(L.equalPart(90, 2), 30);
+  assert.equal(L.equalPart(100, 2), 33.33);
+  assert.equal(L.equalPart(0.3, 2), 0.1);
+  for (let c = 1; c < 500; c++) for (const n of [1, 2, 3, 6]) assert.ok(L.equalPart(c / 100, n) * n <= c / 100 + 1e-9);
+});
+test("trips take their budget from the savings", () => {
+  const s = { ...base, tripSavings: 1000, trips: [{ id: "m", name: "Melbourne", budget: 500 }, { id: "b", name: "Byron", budget: 300 }] };
+  const e = [exp({ pot: "trip", trip: "m", amount: 600 }), exp({ pot: "trip", amount: 50 }), exp({ pot: "trip", trip: "gone", amount: 20 })];
+  const t = L.tripSummary(s, e);
+  assert.deepEqual([t.total, t.used, t.left, t.other, t.unplanned], [2000, 670, 1330, 70, 1030]);
+  assert.deepEqual(t.trips.map((x) => x.used), [600, 0]);
+});
+test("the forecast finds the day the money runs out", () => {
+  // 3000 a month for February, March and April: 9000 in all. 50 days from 10 February to 31 March.
+  const daily = (amount, days) => Array.from({ length: days }, (_, i) => exp({ date: L.addDays("2027-02-10", i), amount }));
+  assert.equal(L.forecast(base, [], "2027-02-09").state, "before");
+  assert.deepEqual(L.forecast(base, [], "2027-02-14"), { state: "early", days: 2 });
+  const fine = L.forecast(base, daily(100, 50), "2027-03-31");
+  assert.deepEqual(fine, { state: "running", pace: 100, left: 1000, short: null });
+  const bad = L.forecast(base, daily(120, 50), "2027-03-31");
+  assert.equal(bad.left, -600);
+  assert.equal(bad.short, "2027-04-26"); // 9000 - 6000 = 3000 lasts 25 days at 120, day 26 is short
+  assert.equal(L.forecast(base, [exp({ date: "2027-02-12", amount: 3100 })], "2027-02-20").short, "2027-02-20");
+  assert.deepEqual(L.forecast(base, daily(100, 80), "2027-05-02"), { state: "after", left: 1000 });
+});
+test("new kinds of data survive a backup, and a broken split is dropped without losing the expense", () => {
+  const settings = { ...base, regular: [cost()], trips: [{ id: "m", name: "Melbourne", budget: 500, start: "2027-03-01", end: null }] };
+  const e = exp({ amount: 90, pot: "trip", trip: "m", eur: 45, rate: 2, split: [{ name: "Max", amount: 30, settled: true }] });
+  assert.deepEqual(L.readBackup(L.makeBackup({ settings, expenses: [e] })), { settings, expenses: [e] });
+  const broken = L.cleanExpense(exp({ split: [{ name: "Max", amount: 99 }] }));
+  assert.equal(broken.amount, 10); assert.equal(broken.split, undefined);
 });

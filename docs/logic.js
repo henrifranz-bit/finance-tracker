@@ -15,6 +15,7 @@ export function emptySettings() {
     rentFromBudget: false, tuitionFromBudget: false,
     paid: {}, confirmed: {},
     rateAuto: true, rateDate: null, rateByMonth: {},
+    regular: [], trips: [],
   };
 }
 
@@ -73,16 +74,36 @@ export function readRate(data) {
   return typeof data.rate === "number" && data.rate > 0.8 && data.rate < 4 ? { rate: data.rate, date: data.date } : null;
 }
 
+// What an expense costs you: the amount paid, less what others owe you for it.
+export const ownShare = (e) => cents(e.amount - (e.split || []).reduce((a, p) => a + p.amount, 0));
+const inBudget = (e, m) => e.pot === "budget" && monthOf(e.date) === m;
+
+// How often a regular cost is charged in a month, inside your stay.
+export function chargesIn(s, cost, m) {
+  const end = cost.end && cost.end < s.stayEnd ? cost.end : s.stayEnd;
+  if (cost.every === "month") {
+    const day = Math.min(Number(cost.start.slice(8)), daysIn(m)), date = `${m}-${String(day).padStart(2, "0")}`;
+    return date >= cost.start && date <= end && m >= monthOf(s.stayStart) ? 1 : 0;
+  }
+  const step = cost.every === "week" ? 7 : 14, first = `${m}-01`, last = `${m}-${daysIn(m)}`;
+  let n = 0, date = cost.start;
+  if (date < first) date = addDays(date, Math.ceil(daysBetween(date, first) / step) * step);
+  for (; date <= last && date <= end; date = addDays(date, step)) if (date >= s.stayStart) n++;
+  return n;
+}
+export const regularCost = (s, cost, m) => cents(chargesIn(s, cost, m) * cost.amount * (cost.currency === "EUR" ? rateFor(s, m) : 1));
+
 export function monthSummary(s, expenses, m) {
   const income = cents((s.parents + s.scholarship) * rateFor(s, m));
   const rentCount = rentDates(s).filter((d) => monthOf(d) === m).length;
   const rent = cents(rentCount * s.rentWeekly * 2);
   const tuition = s.tuitionDate && monthOf(s.tuitionDate) === m ? s.tuition || 0 : 0;
-  const free = cents(income - (s.rentFromBudget ? rent : 0) - (s.tuitionFromBudget ? tuition : 0));
+  const regular = cents(s.regular.reduce((a, cost) => a + regularCost(s, cost, m), 0));
+  const free = cents(income - (s.rentFromBudget ? rent : 0) - (s.tuitionFromBudget ? tuition : 0) - regular);
   let spent = 0;
-  for (const e of expenses) if (e.pot === "budget" && monthOf(e.date) === m) spent += e.amount;
+  for (const e of expenses) if (inBudget(e, m)) spent += ownShare(e);
   spent = cents(spent);
-  return { income, rentCount, rent, tuition, free, spent, left: cents(free - spent) };
+  return { income, rentCount, rent, tuition, regular, free, spent, left: cents(free - spent) };
 }
 
 // Money left at the end of each day of the month, up to and including `lastDay`. Entry 0 is the start of the month.
@@ -90,7 +111,7 @@ export function balanceByDay(s, expenses, m, lastDay) {
   const spent = Array(lastDay + 1).fill(0);
   for (const e of expenses) {
     const day = Number(e.date.slice(8));
-    if (e.pot === "budget" && monthOf(e.date) === m && day <= lastDay) spent[day] += e.amount;
+    if (inBudget(e, m) && day <= lastDay) spent[day] += ownShare(e);
   }
   let left = monthSummary(s, [], m).free;
   return spent.map((x) => (left = cents(left - x)));
@@ -99,17 +120,62 @@ export function balanceByDay(s, expenses, m, lastDay) {
 // Budget spending of a month per category, largest first.
 export function byCategory(expenses, m) {
   const totals = new Map();
-  for (const e of expenses) if (e.pot === "budget" && monthOf(e.date) === m) totals.set(e.category, (totals.get(e.category) || 0) + e.amount);
+  for (const e of expenses) if (inBudget(e, m)) totals.set(e.category, (totals.get(e.category) || 0) + ownShare(e));
   return [...totals].map(([category, amount]) => ({ category, amount: cents(amount) })).sort((a, b) => b.amount - a.amount);
 }
 
+// `trips` lists each planned trip with what it used, `other` is trip spending without a planned trip.
+// `unplanned` is what is left of the savings once every trip keeps its budget (or more, if it went over).
 export function tripSummary(s, expenses) {
-  const total = cents((s.tripSavings || 0) * s.rate);
-  let used = 0;
-  for (const e of expenses) if (e.pot === "trip") used += e.amount;
-  used = cents(used);
-  return { total, used, left: cents(total - used) };
+  const total = cents((s.tripSavings || 0) * s.rate), byTrip = new Map(s.trips.map((t) => [t.id, 0]));
+  let used = 0, other = 0;
+  for (const e of expenses) if (e.pot === "trip") {
+    used += ownShare(e);
+    if (byTrip.has(e.trip)) byTrip.set(e.trip, byTrip.get(e.trip) + ownShare(e)); else other += ownShare(e);
+  }
+  const trips = s.trips.map((t) => ({ ...t, used: cents(byTrip.get(t.id)) }));
+  return {
+    total, used: cents(used), left: cents(total - used), trips, other: cents(other),
+    unplanned: cents(total - other - trips.reduce((a, t) => a + Math.max(t.budget, t.used), 0)),
+  };
 }
+
+// Does the money last until the last day? Looks at the average day of the past four weeks.
+// Money left over in one month carries on to the next, and each month's budget counts from its first day.
+export function forecast(s, expenses, today) {
+  if (today < s.stayStart) return { state: "before" };
+  const all = months(s), free = new Map(all.map((m) => [m, monthSummary(s, [], m).free]));
+  const counted = expenses.filter((e) => e.pot === "budget" && free.has(monthOf(e.date)));
+  const spent = counted.reduce((a, e) => a + ownShare(e), 0);
+  const available = (date) => all.reduce((a, m) => a + (m <= monthOf(date) ? free.get(m) : 0), 0);
+  if (today > s.stayEnd) return { state: "after", left: cents(available(s.stayEnd) - spent) };
+  const lived = daysBetween(s.stayStart, today) + 1;
+  if (lived < 7) return { state: "early", days: 7 - lived };
+  const window = Math.min(28, lived), from = addDays(today, 1 - window);
+  const pace = counted.reduce((a, e) => a + (e.date >= from && e.date <= today ? ownShare(e) : 0), 0) / window;
+  let short = null, left = available(today) - spent;
+  if (left < -0.005) short = today;
+  for (let d = addDays(today, 1), n = 1; d <= s.stayEnd; d = addDays(d, 1), n++) {
+    left = available(d) - spent - pace * n;
+    if (left < -0.005) short ??= d;
+  }
+  return { state: "running", pace: cents(pace), left: cents(left), short };
+}
+
+// Open debts per person, largest first. Names are matched without regard to capitals.
+export const personKey = (name) => name.trim().toLowerCase();
+export function owedToYou(expenses) {
+  const people = new Map();
+  for (const e of expenses) for (const p of e.split || []) if (!p.settled) {
+    const k = personKey(p.name), x = people.get(k) || { name: p.name, amount: 0, count: 0 };
+    x.amount = cents(x.amount + p.amount);
+    x.count++;
+    people.set(k, x);
+  }
+  return [...people.values()].sort((a, b) => b.amount - a.amount);
+}
+// Equal parts in whole cents. Leftover cents stay with you.
+export const equalPart = (amount, people) => Math.floor(Math.round(amount * 100) / (people + 1) + 1e-9) / 100;
 
 export function payments(s) {
   const out = rentDates(s).map((date) => ({ key: "rent-" + date, date, label: "Rent, 2 weeks", amount: s.rentWeekly * 2 }));
@@ -160,9 +226,36 @@ export function cleanSettings(data) {
   s.rateAuto = data.rateAuto !== false;
   if (isDate(data.rateDate)) s.rateDate = data.rateDate;
   if (isObject(data.rateByMonth)) for (const [m, r] of Object.entries(data.rateByMonth)) if (isDate(m + "-01") && Number.isFinite(r) && r > 0) s.rateByMonth[m] = r;
+  if (Array.isArray(data.regular)) s.regular = data.regular.map(cleanRegular).filter(Boolean);
+  if (Array.isArray(data.trips)) s.trips = data.trips.map(cleanTrip).filter(Boolean);
   if (isObject(data.paid)) for (const k of Object.keys(data.paid)) if (data.paid[k] === true) s.paid[k] = true;
   if (isObject(data.confirmed)) for (const k of CONFIRMABLE) if (data.confirmed[k] === true) s.confirmed[k] = true;
   return s;
+}
+
+const positive = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
+function cleanRegular(c) {
+  if (!isObject(c) || !c.id || !String(c.name || "").trim() || !positive(c.amount) || !isDate(c.start)) return null;
+  return {
+    id: String(c.id), name: String(c.name).trim().slice(0, 40), amount: cents(c.amount), currency: c.currency === "EUR" ? "EUR" : "AUD",
+    every: ["week", "fortnight"].includes(c.every) ? c.every : "month", start: c.start, end: isDate(c.end) ? c.end : null,
+  };
+}
+function cleanTrip(t) {
+  if (!isObject(t) || !t.id || !String(t.name || "").trim() || !positive(t.budget)) return null;
+  return { id: String(t.id), name: String(t.name).trim().slice(0, 40), budget: cents(t.budget), start: isDate(t.start) ? t.start : null, end: isDate(t.end) ? t.end : null };
+}
+// Fields that only some expenses have: the euro amount it was entered in, its trip, and who owes a part of it.
+function extras(e, amount) {
+  const out = {};
+  if (positive(e.eur) && positive(e.rate)) Object.assign(out, { eur: cents(e.eur), rate: e.rate });
+  if (e.pot === "trip" && e.trip) out.trip = String(e.trip);
+  if (Array.isArray(e.split)) {
+    const split = e.split.filter((p) => isObject(p) && String(p.name || "").trim() && positive(p.amount))
+      .map((p) => ({ name: String(p.name).trim().slice(0, 40), amount: cents(p.amount), settled: p.settled === true }));
+    if (split.length && split.reduce((a, p) => a + p.amount, 0) <= amount + 0.005) out.split = split;
+  }
+  return out;
 }
 
 export function cleanExpense(e) {
@@ -175,6 +268,7 @@ export function cleanExpense(e) {
     note: String(e.note || "").slice(0, 80),
     pot: e.pot === "trip" ? "trip" : "budget",
     ts: Number(e.ts) || 0,
+    ...extras(e, cents(e.amount)),
   };
 }
 
@@ -200,6 +294,7 @@ export function toCsv(expenses) {
     return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   const rows = [...expenses].sort((a, b) => (a.date < b.date ? -1 : 1))
-    .map((e) => [e.date, e.category, e.note, e.pot === "trip" ? "Trip savings" : "Monthly budget", e.amount.toFixed(2)]);
-  return [["Date", "Category", "Note", "Paid from", "Amount (AUD)"], ...rows].map((r) => r.map(cell).join(",")).join("\r\n");
+    .map((e) => [e.date, e.category, e.note, e.pot === "trip" ? "Trip savings" : "Monthly budget", e.amount.toFixed(2), ownShare(e).toFixed(2),
+      (e.split || []).map((p) => `${p.name} ${p.amount.toFixed(2)}${p.settled ? " (paid back)" : ""}`).join("; ")]);
+  return [["Date", "Category", "Note", "Paid from", "Amount paid (AUD)", "Your share (AUD)", "Owed by"], ...rows].map((r) => r.map(cell).join(",")).join("\r\n");
 }
