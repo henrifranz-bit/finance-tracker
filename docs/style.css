@@ -77,6 +77,22 @@ section > h2{margin-bottom:12px}
 #owedHint{margin-top:10px}
 .back{display:inline-flex;align-items:center;gap:2px;border:0;background:none;color:var(--muted);font-weight:500;min-height:44px;padding:0 8px 0 0;margin:-12px 0 4px -4px}
 #tripTotals{margin-top:20px}
+#searchBox{display:flex;align-items:center;gap:10px;height:48px;margin-top:16px;padding:0 14px;border-radius:16px;background:var(--card);color:var(--muted)}
+#searchBox:focus-within{box-shadow:0 0 0 2px var(--ink)}
+#searchBox input{flex:1;height:48px;border:0;background:none;outline:0;color:var(--ink);appearance:none;-webkit-appearance:none}
+.weeknav{display:flex;align-items:center;gap:6px;padding-left:4px}
+.weeknav h1{flex:1}
+.weeknav button{width:44px;height:44px;border:0;border-radius:50%;background:var(--card);display:grid;place-items:center}
+.weeknav button:disabled{opacity:.35;cursor:default}
+.flip{transform:rotate(180deg)}
+#weekTotal{display:block;font-size:52px;font-weight:700;letter-spacing:-.045em;line-height:1.1;margin-top:20px;padding-inline:2px}
+#weekCompare{padding-inline:4px;color:var(--muted)}#weekCompare.good{color:var(--good);font-weight:500}#weekCompare.bad{color:var(--crit);font-weight:500}
+#weekDays{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;padding:16px 12px 12px;margin-top:22px;text-align:center;font-size:14px;color:var(--muted)}
+#weekDays .col{height:104px;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:5px;margin-bottom:8px;font-size:13px;color:var(--ink);font-weight:500}
+#weekDays i{display:block;width:100%;max-width:30px;min-height:3px;border-radius:6px 6px 2px 2px;background:var(--ink)}
+#weekDays i.none{background:var(--track)}
+#weekDays .today{color:var(--ink);font-weight:700}
+#backupHint button+button{margin-left:22px}
 .addrow{color:var(--ink);font-weight:600}
 .addrow .tile{background:var(--ink);color:var(--on)}
 

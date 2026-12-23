@@ -2,7 +2,7 @@ import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
   isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
   makeBackup, readBackup, toCsv, rateFor, applyLiveRate, readRate, remindersFile,
-  ownShare, regularCost, forecast, owedToYou, personKey, equalPart,
+  ownShare, regularCost, forecast, owedToYou, personKey, equalPart, guessCategory, searchExpenses, mondayOf, weekReview, addDays,
 } from "./logic.js";
 
 const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
@@ -13,7 +13,7 @@ const $ = (id) => document.getElementById(id);
 
 let state = { settings: emptySettings(), expenses: [], lastBackup: null };
 let view = "month";
-let month = null;
+let month = null, week = null; // the month on the dashboard, the Monday of the week in the review
 const newId = (letter) => letter + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 
 // ---------- small helpers ----------
@@ -66,6 +66,7 @@ function load() {
       settings: cleanSettings(d.settings),
       expenses: (d.expenses || []).map(cleanExpense).filter(Boolean),
       lastBackup: isDate(d.lastBackup) ? d.lastBackup : null,
+      backupLater: isDate(d.backupLater) ? d.backupLater : null,
     };
   } catch {
     // Keep the unreadable data so that it can still be rescued.
@@ -98,6 +99,44 @@ function widget(label, value, hint, cls, mark, open) {
   const b = el(open ? "button" : "div", "widget", el("span", "top", label, mark), el("b", null, value), el("small", cls, hint));
   if (open) { b.type = "button"; b.addEventListener("click", () => show(open)); }
   return b;
+}
+const compareWeek = (w) => {
+  const diff = w.total - w.before, than = w.running ? "by this day last week" : "the week before";
+  if (!w.before) return ["", w.running ? "Nothing spent by this day last week" : "Nothing spent the week before"];
+  if (Math.abs(diff) < 0.5) return ["", `The same as ${than}`];
+  return [diff < 0 ? "good" : "bad", `${money(Math.abs(diff))} ${diff < 0 ? "less" : "more"} than ${than}`];
+};
+function weekWidget(today) {
+  // On Mondays the finished week is the interesting one.
+  const monday = mondayOf(today) === today ? addDays(today, -7) : mondayOf(today), w = weekReview(state.expenses, monday, today);
+  const b = widget(w.running ? "This week" : "Last week", money(w.total), compareWeek(w)[1], "", null, "week");
+  b.classList.add("span");
+  b.addEventListener("click", () => { week = monday; render(); });
+  return b;
+}
+function renderWeek() {
+  const today = todayDate(), current = mondayOf(today);
+  week ??= current;
+  const w = weekReview(state.expenses, week, today), [cls, text] = compareWeek(w), top = Math.max(...w.days, 1);
+  $("weekTitle").textContent = week === current ? "This week" : week === addDays(current, -7) ? "Last week" : "Week";
+  $("weekDates").textContent = `${dateText(week, { day: "numeric", month: "long" })} to ${dateText(w.end, { day: "numeric", month: "long" })}`;
+  $("weekTotal").textContent = money(w.total);
+  $("weekCompare").textContent = text;
+  $("weekCompare").className = cls;
+  $("weekNext").disabled = week >= current;
+  $("weekBack").disabled = !state.expenses.some((e) => e.date < week);
+  $("weekDays").replaceChildren(...w.days.map((v, i) => {
+    const date = addDays(week, i), bar = el("i", v ? "" : "none");
+    bar.style.height = (v / top) * 74 + "px";
+    const day = el("div", date === today ? "today" : "", el("div", "col", v ? Math.round(v).toLocaleString("en-AU") : null, bar), dateText(date, { weekday: "short" }));
+    day.setAttribute("role", "img");
+    day.setAttribute("aria-label", `${fmtDate(date)}: ${money(v)}`);
+    return day;
+  }));
+  $("weekCategories").replaceChildren(...(w.categories.length ? w.categories.map((c) => el("div", "row", categoryTile(c.category),
+    el("span", "what", c.category, w.before ? el("small", null, `${money(c.before)} ${w.running ? "by this day last week" : "the week before"}`) : null), el("span", "amt", money(c.amount, 2)))) : [el("p", "empty", "No expenses in this week.")]));
+  $("weekLargest").hidden = !w.largest.length;
+  $("weekLargest").replaceChildren(el("h2", null, "Largest expenses"), el("div", "group", ...w.largest.map(expenseRow)));
 }
 function forecastWidget(today) {
   const s = state.settings, f = forecast(s, state.expenses, today), end = dateText(s.stayEnd, { day: "numeric", month: "long" });
@@ -180,6 +219,7 @@ function renderMonth() {
     widget("Trip savings", money(t.left), `left of ${money(t.total)}`, "", ring(t.total ? t.left / t.total : 0), "trips"),
     widget("Paid", `${paid} of ${due.length}`, `${money(due.reduce((a, p) => a + (p.paid ? 0 : p.amount), 0))} still to pay`, "", ring(due.length ? paid / due.length : 0), "payments"),
     widget("Spent", money(c.spent), c.free > 0 ? `${Math.round((c.spent / c.free) * 100)}% of ${money(c.free)}` : "No budget this month", "", ring(c.free > 0 ? c.spent / c.free : 0), "expenses"),
+    weekWidget(today),
     forecastWidget(today),
   );
   const owed = owedToYou(state.expenses);
@@ -231,13 +271,16 @@ function monthButton(m, content, label) {
 function renderBackupHint(today) {
   const since = state.lastBackup || state.expenses.reduce((a, e) => (!a || e.ts < a ? e.ts : a), 0);
   const age = since ? daysBetween(typeof since === "string" ? since : localToday(new Date(since)), today) : 0;
-  const due = !preview && state.expenses.length > 0 && age >= BACKUP_EVERY_DAYS;
+  const due = !preview && state.expenses.length > 0 && age >= BACKUP_EVERY_DAYS && !(state.backupLater > today);
   $("backupHint").hidden = !due;
   if (!due) return;
   const b = el("button", null, "Save a backup file");
   b.type = "button";
   b.addEventListener("click", exportBackup);
-  $("backupHint").replaceChildren(state.lastBackup ? `Your last backup is ${plural(age, "day")} old.` : "You have no backup of your expenses yet.", el("br"), b);
+  const later = el("button", null, "In 3 days");
+  later.type = "button";
+  later.addEventListener("click", () => { state.backupLater = addDays(today, 3); save(); renderMonth(); });
+  $("backupHint").replaceChildren(state.lastBackup ? `Your last backup is ${plural(age, "day")} old.` : "You have no backup of your expenses yet.", " Your data exists only on this phone.", el("br"), b, later);
 }
 
 // ---------- payments ----------
@@ -392,7 +435,20 @@ function expenseRow(e) {
   b.addEventListener("click", () => openSheet(e));
   return b;
 }
+function renderSearch() {
+  const query = $("search").value, on = !!query.trim();
+  $("found").hidden = !on;
+  $("allExpenses").hidden = on;
+  if (!on) return;
+  const hits = newestFirst(searchExpenses(state.expenses, state.settings.trips, query));
+  $("found").replaceChildren(...(hits.length
+    ? [el("div", "day", el("h2", null, `${hits.length} found`), el("span", null, money(hits.reduce((a, e) => a + ownShare(e), 0), 2))), el("div", "group", ...hits.map(expenseRow))]
+    : [el("p", "empty", `Nothing found for "${query.trim()}".`)]));
+}
 function renderExpenses() {
+  $("searchBox").hidden = !state.expenses.length;
+  if (!state.expenses.length) $("search").value = "";
+  renderSearch();
   const stay = months(state.settings), groups = new Map(), out = [];
   for (const e of newestFirst(state.expenses)) groups.set(monthOf(e.date), [...(groups.get(monthOf(e.date)) || []), e]);
   for (const [m, list] of groups) {
@@ -423,6 +479,7 @@ function settle(person) {
 
 // ---------- add and edit sheet ----------
 let editing = null, typed = "", category = CATEGORIES[0], currency = "AUD", split = [], splitByHand = false;
+let categoryPicked = false, potPicked = false; // chosen by hand, so the note no longer changes them
 
 // An edited expense keeps the rate it was entered with.
 const sheetRate = () => editing?.rate || rateFor(state.settings, isDate($("e-date").value) ? monthOf($("e-date").value) : monthOf(todayDate()));
@@ -492,6 +549,11 @@ function chooseCategory(c, setPot = true) {
   }
   if (setPot) { $("e-pot").value = c === "Trip" ? tripPot() : "budget"; sheetMessage(); }
 }
+function followNote() {
+  if (categoryPicked) return;
+  const c = guessCategory($("e-note").value, state.expenses) || CATEGORIES[0];
+  if (c !== category) chooseCategory(c, !potPicked);
+}
 function sheetMessage(error) {
   const d = $("e-date").value, s = state.settings;
   const outside = isDate(d) && $("e-pot").value === "budget" && !months(s).includes(monthOf(d));
@@ -512,6 +574,7 @@ function openSheet(expense) {
   $("sheetDelete").hidden = !expense;
   $("e-date").value = expense ? expense.date : todayDate();
   $("e-note").value = expense ? expense.note : "";
+  categoryPicked = potPicked = !!expense;
   chooseCategory(expense ? expense.category : CATEGORIES[0]);
   if (expense) {
     $("e-pot").value = expense.trip ? "trip:" + expense.trip : expense.pot;
@@ -705,12 +768,13 @@ function render() {
   $("app").hidden = !ready;
   if (!ready) return;
   $("setupForm").replaceChildren(); // it uses the same field ids as the Settings tab
-  for (const v of ["month", "expenses", "payments", "trips", "figures"]) $("v-" + v).hidden = v !== view;
-  document.querySelectorAll("nav [data-view]").forEach((b) => (b.dataset.view === (view === "trips" ? "month" : view) ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
+  for (const v of ["month", "expenses", "payments", "week", "trips", "figures"]) $("v-" + v).hidden = v !== view;
+  document.querySelectorAll("nav [data-view]").forEach((b) => (b.dataset.view === (view === "trips" || view === "week" ? "month" : view) ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
   if (view === "month") renderMonth();
   if (view === "expenses") renderExpenses();
   if (view === "payments") renderPayments();
   if (view === "trips") renderTrips();
+  if (view === "week") renderWeek();
   if (view === "figures") {
     renderForm($("figuresForm"));
     $("lastBackup").textContent = state.lastBackup ? `Last backup: ${fmtDate(state.lastBackup)}` : "No backup saved yet.";
@@ -736,7 +800,7 @@ for (const c of CATEGORIES) {
   b.type = "button";
   b.dataset.category = c;
   b.setAttribute("role", "radio");
-  b.addEventListener("click", () => chooseCategory(c));
+  b.addEventListener("click", () => { categoryPicked = true; chooseCategory(c); });
   $("cats").append(b);
 }
 $("cats").addEventListener("keydown", (ev) => {
@@ -744,6 +808,7 @@ $("cats").addEventListener("keydown", (ev) => {
   if (!step) return;
   ev.preventDefault();
   const i = (CATEGORIES.indexOf(category) + step + CATEGORIES.length) % CATEGORIES.length;
+  categoryPicked = true;
   chooseCategory(CATEGORIES[i]);
   $("cats").children[i].focus();
 });
@@ -780,7 +845,11 @@ $("expForm").addEventListener("submit", saveSheet);
 $("sheetClose").addEventListener("click", () => $("sheet").close());
 $("sheetDelete").addEventListener("click", deleteExpense);
 $("e-date").addEventListener("change", () => { sheetMessage(); showAmount(); });
-$("e-pot").addEventListener("change", () => sheetMessage());
+$("e-pot").addEventListener("change", () => { potPicked = true; sheetMessage(); });
+$("e-note").addEventListener("input", followNote);
+$("search").addEventListener("input", renderSearch);
+$("weekBack").addEventListener("click", () => { week = addDays(week, -7); renderWeek(); });
+$("weekNext").addEventListener("click", () => { week = addDays(week, 7); renderWeek(); });
 for (const b of $("currency").children) b.addEventListener("click", () => { currency = b.dataset.currency; sheetMessage(); showAmount(); });
 $("splitOpen").addEventListener("click", () => openSplit($("splitPanel").hidden));
 $("splitDone").addEventListener("click", () => openSplit(false));

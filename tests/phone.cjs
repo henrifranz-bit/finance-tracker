@@ -128,6 +128,32 @@ const server = http.createServer((q, r) => {
   await tab("month"); assert.match(await text("#tiles"), /Semester forecast/); await full("month-new"); await fits();
   await tab("figures");
 
+  // The note picks the category, unless one was tapped, and a correction is remembered
+  const chosen = () => page.locator("#cats [aria-checked=true]").innerText();
+  await page.click("#openAdd"); await page.keyboard.type("12"); await page.fill("#e-note", "Opal"); assert.equal(await chosen(), "Transport");
+  await page.click('#cats button:text-is("Uni")'); await page.fill("#e-note", "Opal card"); assert.equal(await chosen(), "Uni"); await page.click("#sheetSave");
+  await page.click("#openAdd"); await page.fill("#e-note", "opal card"); assert.equal(await chosen(), "Uni"); await page.click("#sheetClose");
+
+  // Search
+  await tab("expenses"); await page.fill("#search", "opal"); assert.match(await text("#found"), /1 found\s+A\$12\.00/); await shot("search");
+  await page.locator("#found .row").click(); await page.click("#sheetDelete"); assert.match(await text("#found"), /Nothing found/); await page.click("#toast button"); assert.match(await text("#found"), /1 found/);
+  await page.fill("#search", ""); assert.ok(await page.isVisible("#allExpenses")); await fits();
+
+  // Weekly review
+  await tab("month"); await page.locator("#tiles button", { hasText: "This week" }).click();
+  assert.match(await text("#weekDates"), /15 March to 21 March/); assert.ok(await page.isDisabled("#weekNext")); await full("week"); await fits();
+  await page.click("#weekBack"); assert.equal(await text("#weekTitle"), "Last week"); assert.match(await text("#weekCategories"), /No expenses/); await page.click("#weekNext");
+
+  // Backup reminder: appears after two weeks, can wait three days, goes away after a backup
+  const jump = async (d) => { await page.clock.setFixedTime(new Date(d + "T09:00:00+10:00")); await page.reload(); await page.locator("#hero").waitFor(); };
+  await jump("2027-04-02"); assert.ok(await page.isHidden("#backupHint"));
+  await jump("2027-04-06"); assert.match(await text("#backupHint"), /no backup/); await shot("backup"); await page.click('#backupHint button:text-is("In 3 days")'); assert.ok(await page.isHidden("#backupHint"));
+  await jump("2027-04-08"); assert.ok(await page.isHidden("#backupHint"));
+  await jump("2027-04-09"); assert.ok(await page.isVisible("#backupHint"));
+  await Promise.all([page.waitForEvent("download"), page.click('#backupHint button:text-is("Save a backup file")')]); await page.locator("#backupHint").waitFor({ state: "hidden" });
+  await page.clock.setFixedTime(new Date("2027-03-20T09:00:00+11:00")); await page.reload();
+  await tab("figures");
+
   // Backup, then restore on a second "phone"
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#exportBackup")]);
   const backup = await dl.path();

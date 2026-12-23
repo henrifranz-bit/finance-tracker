@@ -34,6 +34,7 @@
   <symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></symbol>
   <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/></symbol>
   <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></symbol>
   <symbol id="i-settings-2" viewBox="0 0 24 24"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
   <symbol id="i-delete" viewBox="0 0 24 24"><path d="M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z"/><path d="m12 9 6 6"/><path d="m18 9-6 6"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
@@ -74,7 +75,10 @@
     <section><h2 id="budgetTitle"></h2><dl id="ledger" class="group"></dl></section>
   </main>
 
-  <main id="v-expenses" hidden><h1>Expenses</h1><section id="owed" hidden></section><div id="expenses"></div></main>
+  <main id="v-expenses" hidden><h1>Expenses</h1>
+    <label id="searchBox"><svg><use href="#i-search"/></svg><span class="sr">Search expenses</span><input type="search" id="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Shop, category or amount"></label>
+    <div id="found" aria-live="polite" hidden></div>
+    <div id="allExpenses"><section id="owed" hidden></section><div id="expenses"></div></div></main>
 
   <main id="v-payments" hidden><h1>Payments</h1><p class="lead" id="paySub"></p><div id="payments"></div>
     <section><h2>Regular costs</h2><div id="regular" class="group"></div><p class="foot" id="regularNote"></p></section>
@@ -82,6 +86,17 @@
       <div class="group"><button type="button" class="row" id="remind"><span class="tile"><svg><use href="#i-calendar-plus"/></svg></span><span class="what">Add to the iPhone calendar<small>Alerts two days before and on the day</small></span></button></div>
       <p class="foot">Choose Calendar in the menu that opens. If it is not there, choose Save to Files, open the file in the Files app and tap Add All.</p>
     </section>
+  </main>
+
+  <main id="v-week" hidden>
+    <button type="button" class="back" data-view="month"><svg><use href="#i-chevron-left"/></svg>Dashboard</button>
+    <div class="weeknav"><h1 id="weekTitle"></h1><button type="button" id="weekBack" aria-label="Previous week"><svg><use href="#i-chevron-left"/></svg></button><button type="button" id="weekNext" aria-label="Next week"><svg class="flip"><use href="#i-chevron-left"/></svg></button></div>
+    <p class="lead" id="weekDates"></p>
+    <strong id="weekTotal"></strong>
+    <p id="weekCompare"></p>
+    <div id="weekDays" class="group"></div>
+    <section><h2>By category</h2><div id="weekCategories" class="group"></div></section>
+    <section id="weekLargest"></section>
   </main>
 
   <main id="v-trips" hidden>
@@ -125,7 +140,7 @@
     <div id="details">
       <label><span class="sr">Date</span><input type="date" id="e-date" required></label>
       <label><span class="sr">Paid from</span><select id="e-pot"></select></label>
-      <label><span class="sr">Note</span><input type="text" id="e-note" maxlength="80" enterkeyhint="done" placeholder="Add a note"></label>
+      <label><span class="sr">Note</span><input type="text" id="e-note" maxlength="80" enterkeyhint="done" placeholder="Shop or note"></label>
       <button type="button" id="splitOpen" aria-expanded="false"><svg><use href="#i-users"/></svg><span></span></button>
     </div>
     <div id="keys"></div>

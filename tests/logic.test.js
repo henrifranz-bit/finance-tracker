@@ -147,3 +147,32 @@ test("new kinds of data survive a backup, and a broken split is dropped without 
   const broken = L.cleanExpense(exp({ split: [{ name: "Max", amount: 99 }] }));
   assert.equal(broken.amount, 10); assert.equal(broken.split, undefined);
 });
+
+test("the category follows what you chose last time, then known shops", () => {
+  const e = [exp({ note: "Coles", category: "Other", ts: 1 }), exp({ note: "Coles", category: "Shopping", ts: 5 }), exp({ note: "Gleebooks Glebe", category: "Uni", ts: 3 })];
+  const g = (n) => L.guessCategory(n, e);
+  assert.equal(L.guessCategory("Coles", []), "Groceries");
+  assert.equal(g("coles "), "Shopping");
+  assert.equal(g("Coles Newtown"), "Shopping");
+  assert.equal(g("gleebooks"), "Uni");
+  assert.equal(g("Uber"), "Transport"); assert.equal(g("Uber Eats"), "Eating out");
+  assert.equal(g("Hungry Jack's"), "Eating out"); assert.equal(g("Café"), "Eating out");
+  assert.equal(g("Barbecue"), null); assert.equal(g("Col"), null); assert.equal(g(" "), null);
+});
+test("search finds notes, categories, people, trips, months and amounts", () => {
+  const trips = [{ id: "m", name: "Melbourne" }];
+  const e = [exp({ id: "1", note: "Coles", amount: 42.5 }), exp({ id: "2", category: "Trip", pot: "trip", trip: "m", amount: 142 }),
+    exp({ id: "3", category: "Eating out", amount: 60, date: "2027-04-02", split: [{ name: "Lena", amount: 20 }] })];
+  const f = (q) => L.searchExpenses(e, trips, q).map((x) => x.id).join("");
+  assert.deepEqual([f("coles"), f("melb"), f("lena"), f("april"), f("groceries march"), f("42"), f("42,5"), f("A$142"), f("40"), f("coles 142"), f("  ")], ["1", "2", "3", "3", "1", "1", "1", "2", "3", "", ""]);
+});
+test("a running week is compared up to the same weekday", () => {
+  assert.equal(L.mondayOf("2027-03-14"), "2027-03-08"); assert.equal(L.mondayOf("2027-03-08"), "2027-03-08");
+  const e = [exp({ date: "2027-03-01", amount: 10 }), exp({ date: "2027-03-03", amount: 20, category: "Uni" }), exp({ date: "2027-03-07", amount: 40 }),
+    exp({ date: "2027-03-09", amount: 25 }), exp({ date: "2027-03-10", amount: 90, pot: "trip" }), exp({ date: "2027-03-10", amount: 8, split: [{ name: "Max", amount: 3 }] })];
+  const w = L.weekReview(e, "2027-03-08", "2027-03-10");
+  assert.deepEqual([w.running, w.total, w.before], [true, 30, 30]);
+  assert.deepEqual(w.days, [0, 25, 5, 0, 0, 0, 0]);
+  assert.deepEqual(w.categories, [{ category: "Groceries", amount: 30, before: 10 }, { category: "Uni", amount: 0, before: 20 }]);
+  assert.equal(L.weekReview(e, "2027-03-08", "2027-03-15").before, 70);
+});

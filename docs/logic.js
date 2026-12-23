@@ -162,6 +162,65 @@ export function forecast(s, expenses, today) {
   return { state: "running", pace: cents(pace), left: cents(left), short };
 }
 
+// ---- Learning categories ----
+const words = (text) => text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f']/g, "").split(/[^a-z0-9]+/).filter(Boolean);
+// Shops and words known from the start. What you choose yourself always counts more.
+const KNOWN = [
+  ["Eating out", "uber eats|doordash|menulog|mcdonalds|kfc|hungry jacks|subway|guzman|grilld|nandos|dominos|starbucks|cafe|coffee|flat white|restaurant|sushi|ramen|pizza|burger|kebab|brunch|lunch|dinner|breakfast|bakery"],
+  ["Groceries", "coles|woolworths|woolies|aldi|iga|harris farm|costco|supermarket|groceries"],
+  ["Transport", "opal|uber|didi|ola|taxi|train|bus|ferry|tram|lime|fuel|petrol|parking"],
+  ["Uni", "textbook|textbooks|unsw|usyd|uts|macquarie|library|printing|stationery|officeworks|course"],
+  ["Going out", "bar|pub|club|cinema|movie|movies|concert|festival|tickets|beer|beers|wine|drinks|bws|dan murphys"],
+  ["Shopping", "kmart|big w|target|ikea|myer|david jones|jb hi fi|bunnings|uniqlo|zara|h m|cotton on|rebel|amazon|clothes|shoes"],
+  ["Trip", "hostel|airbnb|hotel|flight|flights|qantas|jetstar|virgin australia|rex|greyhound"],
+  ["Other", "chemist|pharmacy|doctor|dentist|haircut|laundry|telstra|optus|vodafone"],
+].map(([category, list]) => [category, list.split("|").map((x) => " " + x + " ")]);
+
+// The category for a note: the same note last time, then the latest note that starts with the same word, then the known shops.
+export function guessCategory(note, expenses) {
+  const w = words(note);
+  if (!w.length) return null;
+  const text = w.join(" "), latest = [...expenses].filter((e) => e.note).sort((a, b) => b.ts - a.ts);
+  const same = latest.find((e) => words(e.note).join(" ") === text);
+  if (same) return same.category;
+  const alike = w[0].length > 2 && latest.find((e) => words(e.note)[0] === w[0]);
+  if (alike) return alike.category;
+  return KNOWN.find(([, list]) => list.some((x) => ` ${text} `.includes(x)))?.[0] || null;
+}
+
+// ---- Search ----
+// Every word has to match the note, category, trip, a person, the month, or the start of an amount.
+export function searchExpenses(expenses, trips, query) {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [];
+  return expenses.filter((e) => {
+    const month = parse(e.date).toLocaleDateString("en-AU", { month: "long", year: "numeric", timeZone: "UTC" });
+    const text = [e.note, e.category, month, e.pot === "trip" ? trips.find((t) => t.id === e.trip)?.name || "trip savings" : "", ...(e.split || []).map((p) => p.name)].join(" ").toLowerCase();
+    const amounts = [e.amount, ownShare(e), e.eur].filter(Boolean).map((n) => n.toFixed(2));
+    return terms.every((t) => {
+      const number = t.replace(/^(a\$|\$|€)/, "").replace(",", ".");
+      return text.includes(t) || (/^\d+(\.\d{0,2})?$/.test(number) && amounts.some((a) => (number.includes(".") ? a.startsWith(number) : a.split(".")[0] === number)));
+    });
+  });
+}
+
+// ---- Weekly review ----
+export const mondayOf = (date) => addDays(date, -((parse(date).getUTCDay() + 6) % 7));
+// The week from `monday`, compared with the week before. A week that is still running is compared up to the same weekday.
+export function weekReview(expenses, monday, today) {
+  const end = addDays(monday, 6), running = today >= monday && today < end, until = running ? today : end;
+  const within = (from, to) => expenses.filter((e) => e.pot === "budget" && e.date >= from && e.date <= to);
+  const sum = (list) => cents(list.reduce((a, e) => a + ownShare(e), 0));
+  const now = within(monday, end), before = within(addDays(monday, -7), addDays(until, -7));
+  const categories = CATEGORIES.map((category) => ({ category, amount: sum(now.filter((e) => e.category === category)), before: sum(before.filter((e) => e.category === category)) }))
+    .filter((c) => c.amount || c.before).sort((a, b) => b.amount - a.amount || b.before - a.before);
+  return {
+    end, running, total: sum(now), before: sum(before), categories,
+    days: Array.from({ length: 7 }, (_, i) => sum(now.filter((e) => e.date === addDays(monday, i)))),
+    largest: [...now].sort((a, b) => ownShare(b) - ownShare(a)).slice(0, 3),
+  };
+}
+
 // Open debts per person, largest first. Names are matched without regard to capitals.
 export const personKey = (name) => name.trim().toLowerCase();
 export function owedToYou(expenses) {
