@@ -58,7 +58,12 @@ const server = http.createServer((q, r) => {
   const box = await page.locator("#chart").boundingBox();
   await page.mouse.move(box.x + 60, box.y + 50); assert.match(await text("#leftSub"), /Mar: A\$2,700 left/);
   await page.mouse.move(5, 5); assert.match(await text("#leftSub"), /a day for the 12 days left/);
-  await page.click('#monthPick button:text-is("Apr")'); assert.equal(await text("#left"), "A$2,700"); await fits();
+  const line = () => page.locator("#chart").getAttribute("class");
+  assert.equal(await line(), "good"); assert.match(await text("#paceNote"), /more left/);
+  await add("400", "Uni", { "#e-note": "Course book" }); assert.equal(await line(), "bad"); assert.match(await text("#paceNote"), /less left/); await shot("line-red");
+  await tab("expenses"); await page.locator("#expenses .row", { hasText: "Course book" }).click(); await page.click("#sheetDelete"); await tab("month"); assert.equal(await line(), "good"); await shot("line-green");
+  await page.click('#monthPick button:text-is("Feb")'); assert.equal(await line(), "good");
+  await page.click('#monthPick button:text-is("Apr")'); assert.equal(await line(), ""); assert.equal(await text("#left"), "A$2,700"); await fits();
   await page.click('#semester button:has-text("Mar")'); assert.equal(await text("#left"), "A$1,200");
 
   // Drag the sheet closed
@@ -190,7 +195,7 @@ const server = http.createServer((q, r) => {
   assert.match(await text("#expenses"), /5\.00/); assert.notDeepStrictEqual(await saved(page), before);
 
   // Over budget, small phone, dark
-  await add("4000", "Uni"); await tab("month"); assert.match(await text("#leftLabel"), /Over budget/); 
+  await add("4000", "Uni"); await tab("month"); assert.match(await text("#leftLabel"), /Over budget/); assert.equal(await line(), "bad");
   await page.emulateMedia({ colorScheme: "dark" }); await page.setViewportSize({ width: 320, height: 568 }); await fits(); await shot("dark-over-small"); if (shots) await page.screenshot({ path: `${shots}/dark-full.png`, fullPage: true });
   await page.click("#openAdd"); await shot("dark-add-small"); 
   assert.deepEqual(errors, []);

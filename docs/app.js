@@ -228,6 +228,9 @@ function renderMonth() {
   const lastDay = isNow ? dayNow : month < current ? days : Math.max(0, ...mine.filter((e) => e.pot === "budget").map((e) => Number(e.date.slice(8))));
   drawChart(c, days, lastDay, sub);
   const ahead = c.free > 0 && isNow ? (c.free * dayNow) / days - c.spent : null;
+  // Green while the month is on plan, red below plan or over budget. A month that has not started has no colour.
+  const bad = over || (isNow ? ahead < 0 : c.covered > 0);
+  $("chart").className = bad ? "bad" : month > current ? "" : "good";
   $("paceNote").className = ahead === null ? "" : ahead < 0 ? "bad" : "good";
   $("paceNote").textContent = ahead === null ? "" : `${money(Math.abs(ahead))} ${ahead < 0 ? "less" : "more"} left than planned`;
 

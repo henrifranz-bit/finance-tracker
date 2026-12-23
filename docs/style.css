@@ -46,7 +46,8 @@ section > h2{margin-bottom:12px}
 #chart .line{stroke:var(--ink);stroke-width:2.5}
 #chart .dot{fill:var(--ink);stroke:var(--bg);stroke-width:3}
 #chart .cursor{stroke:var(--track);stroke-width:1.5}
-.over #chart .line{stroke:var(--crit)}.over #chart .dot{fill:var(--crit)}
+#chart.good .line{stroke:var(--good)}#chart.good .dot{fill:var(--good)}
+#chart.bad .line{stroke:var(--crit)}#chart.bad .dot{fill:var(--crit)}
 .over #left{color:var(--crit)}
 .caption{display:flex;justify-content:space-between;gap:12px;padding:10px 4px 0;font-size:15px;color:var(--muted)}
 #paceNote.good{color:var(--good);font-weight:500}#paceNote.bad{color:var(--crit);font-weight:500}
