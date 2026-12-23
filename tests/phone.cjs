@@ -1,0 +1,97 @@
+// Drives the app in a phone-sized browser. Run: node tests/phone.cjs [screenshot folder]
+const { chromium, devices } = require("playwright");
+const http = require("http"), fs = require("fs"), path = require("path"), assert = require("assert");
+const root = path.join(__dirname, "../docs"), shots = process.argv[2];
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".webmanifest": "application/manifest+json", ".woff2": "font/woff2" };
+const server = http.createServer((q, r) => {
+  let p = decodeURIComponent(q.url.split("?")[0]); if (p.endsWith("/")) p += "index.html";
+  const f = path.join(root, p); if (!fs.existsSync(f)) { r.writeHead(404); return r.end(); }
+  r.writeHead(200, { "content-type": types[path.extname(f)] || "text/plain" }); fs.createReadStream(f).pipe(r);
+});
+(async () => {
+  await new Promise((r) => server.listen(0, r));
+  const url = `http://localhost:${server.address().port}/`;
+  const browser = await chromium.launch();
+  const { defaultBrowserType, ...iphone } = devices["iPhone 13"];
+  const ctx = await browser.newContext({ ...iphone, locale: "de-DE", timezoneId: "Australia/Sydney", acceptDownloads: true });
+  const page = await ctx.newPage(), errors = [];
+  page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.clock.setFixedTime(new Date("2027-03-20T09:00:00+11:00"));
+  const shot = async (n) => { if (shots) { await page.waitForTimeout(800); await page.screenshot({ path: `${shots}/${n}.png` }); } };
+  const text = (s) => page.locator(s).innerText();
+  const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "wider than the screen");
+  const tab = (v) => page.click(`nav [data-view=${v}]`);
+
+  // Setup, typed the German way
+  await page.goto(url);
+  assert.match(await text("#installHint"), /Home Screen/);
+  await shot("setup");
+  await page.click("#setupDone"); assert.match(await text("#setupError"), /first day/);
+  for (const [k, v] of Object.entries({ stayStart: "2027-02-10", stayEnd: "2027-04-30", parents: "1.000", scholarship: "500", rate: "1,8", rentWeekly: "300", rentFirst: "2027-03-02", tuition: "5.000", tuitionDate: "2027-03-15", tripSavings: "100" })) { await page.fill("#f-" + k, v); await page.locator("#f-" + k).blur(); }
+  assert.equal(await page.inputValue("#f-rate"), "1.8");
+  await page.click("#setupDone");
+  assert.equal(await text("#left"), "A$2,700"); await fits();
+
+  // Three expenses
+  await page.click("#openAdd"); await shot("add-empty");
+  await page.click("#sheetSave"); assert.match(await text("#sheetMsg"), /above zero/);
+  for (const k of ["4", "2", ".", "5", "0", "9"]) await page.click(`#keys button:text-is("${k}")`);
+  assert.equal(await text("#amount"), "A$42.50");
+  await page.click('#cats button:text-is("Eating out")'); await shot("add");
+  assert.ok(await page.evaluate(() => document.querySelector("#sheet").scrollHeight <= document.querySelector("#sheet").clientHeight), "sheet scrolls");
+  await page.click("#sheetSave");
+  assert.equal(await text("#left"), "A$2,658");
+  const add = async (amount, cat, fill = {}) => { await page.click("#openAdd"); for (const k of amount) await page.keyboard.press(k); await page.click(`#cats button:text-is("${cat}")`); for (const [s, v] of Object.entries(fill)) await page.fill(s, v); await page.click("#sheetSave"); };
+  await add("1457,5", "Shopping", { "#e-note": "Surfboard" });
+  assert.equal(await text("#left"), "A$1,200");
+  await add("80", "Trip"); assert.equal(await text("#left"), "A$1,200"); assert.match(await text("#trip"), /A\$100/);
+  await add("15", "Other", { "#e-date": "2026-12-24" }); assert.equal(await text("#left"), "A$1,200");
+  await page.evaluate(() => { document.querySelector("#toast").hidden = true; }); await shot("month");
+  if (shots) await page.screenshot({ path: `${shots}/month-full.png`, fullPage: true });
+
+  // Edit, delete, undo
+  await tab("expenses"); await fits(); await shot("expenses");
+  await page.click('.row:has-text("Surfboard")'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click("#sheetSave");
+  assert.match(await text('.row:has-text("Surfboard")'), /1,457\.00/);
+  await page.click('.row:has-text("Surfboard")'); await page.click("#sheetDelete");
+  assert.equal(await page.locator('.row:has-text("Surfboard")').count(), 0);
+  await page.click("#toast button"); assert.equal(await page.locator('.row:has-text("Surfboard")').count(), 1);
+
+  // Payments
+  await tab("payments"); await fits(); assert.match(await text("#payments"), /overdue/); await shot("payments");
+  await page.locator("#payments input").first().click(); assert.equal(await page.locator("#payments .row.paid").count(), 1);
+
+  // Figures: bad input is refused
+  await tab("figures"); await fits(); await shot("figures");
+  await page.fill("#f-rate", "abc"); await page.locator("#f-rate").blur(); assert.equal(await page.inputValue("#f-rate"), "1.8");
+  await page.fill("#f-stayEnd", "2026-01-01"); await page.locator("#f-stayEnd").blur(); assert.equal(await page.inputValue("#f-stayEnd"), "2027-04-30");
+
+  // Backup, then restore on a second "phone"
+  const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#exportBackup")]);
+  const backup = await dl.path();
+  const ctx2 = await browser.newContext(iphone), p2 = await ctx2.newPage();
+  await p2.clock.setFixedTime(new Date("2027-03-20T09:00:00+11:00"));
+  await p2.goto(url); await p2.setInputFiles("#file", { name: "x.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+  await p2.locator("#toast").getByText("Nothing was changed").waitFor();
+  await p2.setInputFiles("#file", backup); await p2.locator("#app").waitFor();
+  const saved = (p) => p.evaluate(() => { const d = JSON.parse(localStorage["sydney-finance-tracker.v1"]); return [d.settings, d.expenses]; });
+  assert.deepStrictEqual(await saved(p2), await saved(page));
+  await p2.setInputFiles("#file", backup); await p2.click("#confirmNo"); assert.deepStrictEqual(await saved(p2), await saved(page));
+
+  // Offline: server really gone
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.waitForFunction(() => navigator.serviceWorker.controller);
+  server.closeAllConnections(); await new Promise((r) => server.close(r));
+  const before = await saved(page);
+  await page.goto(url + "?add"); await page.locator("#sheet[open]").waitFor(); await page.click("#sheetClose");
+  await add("5", "Groceries"); await page.reload(); await tab("expenses");
+  assert.match(await text("#expenses"), /5\.00/); assert.notDeepStrictEqual(await saved(page), before);
+  assert.ok(await page.evaluate(() => document.fonts.ready.then(() => document.fonts.check("700 20px Bricolage"))));
+
+  // Over budget, small phone, dark
+  await add("4000", "Uni"); await tab("month"); assert.match(await text("#leftLabel"), /Over budget/); 
+  await page.emulateMedia({ colorScheme: "dark" }); await page.setViewportSize({ width: 320, height: 568 }); await fits(); await shot("dark-over-small");
+  await page.click("#openAdd"); await shot("dark-add-small"); 
+  assert.deepEqual(errors, []);
+  await browser.close(); console.log("phone run passed");
+})().catch((e) => { console.error(e); process.exit(1); });
