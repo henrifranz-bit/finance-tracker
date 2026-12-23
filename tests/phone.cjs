@@ -14,9 +14,11 @@ const server = http.createServer((q, r) => {
   const browser = await chromium.launch();
   const { defaultBrowserType, ...iphone } = devices["iPhone 13"];
   const ctx = await browser.newContext({ ...iphone, locale: "de-DE", timezoneId: "Australia/Sydney", acceptDownloads: true });
+  let rate = 1.8;
+  await ctx.route("https://api.frankfurter.dev/**", (r) => (rate ? r.fulfill({ json: { date: "2027-03-19", base: "EUR", quote: "AUD", rate }, headers: { "access-control-allow-origin": "*" } }) : r.abort()));
   const page = await ctx.newPage(), errors = [];
   page.setDefaultTimeout(6000);
-  page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => m.type() === "error" && !(rate === 0 && /ERR_FAILED/.test(m.text())) && errors.push(m.text()));
   await page.clock.setFixedTime(new Date("2027-03-20T09:00:00+11:00"));
   const shot = async (n) => { if (shots) { await page.waitForTimeout(800); await page.screenshot({ path: `${shots}/${n}.png` }); } };
   const text = (s) => page.locator(s).innerText();
@@ -28,6 +30,7 @@ const server = http.createServer((q, r) => {
   assert.match(await text("#installHint"), /Home Screen/);
   await shot("setup");
   await page.click("#setupDone"); assert.match(await text("#setupError"), /first day/);
+  await page.waitForFunction(() => document.querySelector("#f-rate").value === "1.8"); // the live rate fills itself in
   for (const [k, v] of Object.entries({ stayStart: "2027-02-10", stayEnd: "2027-04-30", parents: "1.000", scholarship: "500", rate: "1,8", rentWeekly: "300", rentFirst: "2027-03-02", tuition: "5.000", tuitionDate: "2027-03-15", tripSavings: "100" })) { await page.fill("#f-" + k, v); await page.locator("#f-" + k).blur(); }
   assert.equal(await page.inputValue("#f-rate"), "1.8");
   await page.click("#setupDone");
@@ -80,6 +83,21 @@ const server = http.createServer((q, r) => {
   await tab("figures"); await fits(); await shot("figures"); if (shots) await page.screenshot({ path: `${shots}/figures-full.png`, fullPage: true });
   await page.fill("#f-rate", "abc"); await page.locator("#f-rate").blur(); assert.equal(await page.inputValue("#f-rate"), "1.8");
   await page.fill("#f-stayEnd", "2026-01-01"); await page.locator("#f-stayEnd").blur(); assert.equal(await page.inputValue("#f-stayEnd"), "2027-04-30");
+
+  // Live rate: it arrives by itself, survives a failed update, and gives way to an own rate
+  await page.check("#f-rateAuto"); await page.waitForFunction(() => /European Central Bank, 19 Mar/.test(document.querySelector("#h-rate").textContent));
+  rate = 2; await page.reload(); await page.waitForFunction(() => document.querySelector("#ledger").textContent.includes("A$3,000"));
+  rate = 0; await page.reload(); await page.waitForTimeout(300); assert.match(await text("#ledger"), /For living\s+A\$3,000/);
+  await tab("figures"); await page.fill("#f-rate", "1,8"); await page.locator("#f-rate").blur();
+  assert.equal(await page.isChecked("#f-rateAuto"), false); assert.equal(await text("#h-rate"), "Your own rate");
+  rate = 2; await page.reload(); await page.waitForTimeout(300); assert.match(await text("#ledger"), /For living\s+A\$2,700/);
+
+  // Reminders
+  await tab("payments"); if (shots) await page.screenshot({ path: `${shots}/payments-full.png`, fullPage: true });
+  const [ics] = await Promise.all([page.waitForEvent("download"), page.click("#remind")]);
+  assert.equal(ics.suggestedFilename(), "payment-reminders.ics");
+  assert.equal(fs.readFileSync(await ics.path(), "utf8").match(/BEGIN:VEVENT/g).length, 3);
+  await tab("figures");
 
   // Backup, then restore on a second "phone"
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#exportBackup")]);

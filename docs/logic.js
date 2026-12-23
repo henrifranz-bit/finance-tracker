@@ -14,6 +14,7 @@ export function emptySettings() {
     rentFirst: null, tuitionDate: null, stayStart: null, stayEnd: null,
     rentFromBudget: false, tuitionFromBudget: false,
     paid: {}, confirmed: {},
+    rateAuto: true, rateDate: null, rateByMonth: {},
   };
 }
 
@@ -56,8 +57,24 @@ export function rentDates(s) {
   return out;
 }
 
+// A month that is over keeps the rate it ended with, so that past results do not move with the market.
+export const rateFor = (s, m) => s.rateByMonth[m] ?? s.rate;
+
+export function applyLiveRate(s, { rate, date }, today) {
+  if (isSetUp(s)) for (const m of months(s)) if (m < monthOf(today)) s.rateByMonth[m] ??= s.rate;
+  s.rate = rate;
+  s.rateDate = date;
+  s.confirmed.rate = true;
+}
+
+// Checks the answer of the rate service. Returns null for anything that cannot be a real rate.
+export function readRate(data) {
+  if (!isObject(data) || data.base !== "EUR" || data.quote !== "AUD" || !isDate(data.date)) return null;
+  return typeof data.rate === "number" && data.rate > 0.8 && data.rate < 4 ? { rate: data.rate, date: data.date } : null;
+}
+
 export function monthSummary(s, expenses, m) {
-  const income = cents((s.parents + s.scholarship) * s.rate);
+  const income = cents((s.parents + s.scholarship) * rateFor(s, m));
   const rentCount = rentDates(s).filter((d) => monthOf(d) === m).length;
   const rent = cents(rentCount * s.rentWeekly * 2);
   const tuition = s.tuitionDate && monthOf(s.tuitionDate) === m ? s.tuition || 0 : 0;
@@ -100,6 +117,20 @@ export function payments(s) {
   return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)).map((p) => ({ ...p, paid: !!s.paid[p.key] }));
 }
 
+// Calendar file with one all-day entry per open payment. Each has two alerts: 9 am two days before, and 9 am on the day.
+export function remindersFile(s, today) {
+  const day = (d) => d.replaceAll("-", "");
+  const alert = (trigger, text) => ["BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${text}`, `TRIGGER:${trigger}`, "END:VALARM"];
+  const events = payments(s).filter((p) => !p.paid && p.date >= today).flatMap((p) => {
+    const text = `${p.key === "tuition" ? "Tuition" : "Rent"} due: A$${p.amount.toFixed(2).replace(".00", "")}`;
+    return ["BEGIN:VEVENT", `UID:${p.key}@sydney-finance-tracker`, `DTSTAMP:${day(today)}T000000Z`,
+      `DTSTART;VALUE=DATE:${day(p.date)}`, `DTEND;VALUE=DATE:${day(addDays(p.date, 1))}`, `SUMMARY:${text}`, "TRANSP:TRANSPARENT",
+      ...alert("-P1DT15H", text), ...alert("PT9H", text), "END:VEVENT"];
+  });
+  if (!events.length) return null;
+  return ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Sydney finance tracker//EN", "CALSCALE:GREGORIAN", ...events, "END:VCALENDAR", ""].join("\r\n");
+}
+
 // Reads what someone typed, with a German or an English decimal separator.
 // "1.200" and "1,200" mean 1200. A rate is never in the thousands, so there "1.753" means 1.753.
 export function parseNumber(text, { rate = false } = {}) {
@@ -126,6 +157,9 @@ export function cleanSettings(data) {
   for (const k of NUMBERS) if (typeof data[k] === "number" && Number.isFinite(data[k]) && data[k] >= 0) s[k] = data[k];
   for (const k of DATES) if (isDate(data[k])) s[k] = data[k];
   for (const k of SWITCHES) s[k] = data[k] === true;
+  s.rateAuto = data.rateAuto !== false;
+  if (isDate(data.rateDate)) s.rateDate = data.rateDate;
+  if (isObject(data.rateByMonth)) for (const [m, r] of Object.entries(data.rateByMonth)) if (isDate(m + "-01") && Number.isFinite(r) && r > 0) s.rateByMonth[m] = r;
   if (isObject(data.paid)) for (const k of Object.keys(data.paid)) if (data.paid[k] === true) s.paid[k] = true;
   if (isObject(data.confirmed)) for (const k of CONFIRMABLE) if (data.confirmed[k] === true) s.confirmed[k] = true;
   return s;

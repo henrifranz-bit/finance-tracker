@@ -1,12 +1,13 @@
 import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
   isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
-  makeBackup, readBackup, toCsv,
+  makeBackup, readBackup, toCsv, rateFor, applyLiveRate, readRate, remindersFile,
 } from "./logic.js";
 
 const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
 const KEY = "sydney-finance-tracker.v1" + (preview ? ".preview2" : "");
 const BACKUP_EVERY_DAYS = 14;
+const RATE_URL = "https://api.frankfurter.dev/v2/rate/eur/aud?providers=ecb";
 const $ = (id) => document.getElementById(id);
 
 let state = { settings: emptySettings(), expenses: [], lastBackup: null };
@@ -186,10 +187,10 @@ function renderMonth() {
   // Budget
   $("budgetTitle").textContent = `Budget for ${dateText(month + "-01", { month: "long" })}`;
   const rentHint = `${plural(c.rentCount, "payment")} of ${money(s.rentWeekly * 2)}`;
-  const rows = [ledgerRow("Parents", money(s.parents * s.rate), euro(s.parents)), ledgerRow("Scholarship", money(s.scholarship * s.rate), euro(s.scholarship))];
+  const rows = [ledgerRow("Parents", money(s.parents * rateFor(s, month)), euro(s.parents)), ledgerRow("Scholarship", money(s.scholarship * rateFor(s, month)), euro(s.scholarship))];
   if (s.rentFromBudget) rows.push(ledgerRow("Rent", money(-c.rent), rentHint));
   if (s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition", money(-c.tuition), "Due " + fmtDate(s.tuitionDate)));
-  rows.push(ledgerRow("For living", money(c.free), `At A$${s.rate} for €1`, "sum"));
+  rows.push(ledgerRow("For living", money(c.free), `At A$${rateFor(s, month)} for €1`, "sum"));
   if (!s.rentFromBudget && c.rent) rows.push(ledgerRow("Rent, paid separately", money(c.rent), rentHint));
   if (!s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition, paid separately", money(c.tuition), "Due " + fmtDate(s.tuitionDate)));
   $("ledger").replaceChildren(...rows);
@@ -241,6 +242,7 @@ function renderPayments() {
   $("paySub").textContent = !all.length ? "Enter your rent and tuition under Settings to see what is due."
     : open.length ? `Tick a payment once it has left the account. ${money(open.reduce((a, p) => a + p.amount, 0))} still to pay.` : "Everything is paid.";
   const part = (title, list) => (list.length ? [el("section", null, el("h2", null, title), el("div", "group", ...list.map((p) => paymentRow(p, today))))] : []);
+  $("reminders").hidden = !open.length;
   $("payments").replaceChildren(...part("To pay", open), ...part("Paid", paid));
 }
 
@@ -340,7 +342,7 @@ function deleteExpense() {
 // ---------- figures form, shared by setup and the Settings tab ----------
 const FIELDS = [
   ["Your stay", [["stayStart", "First day", "date"], ["stayEnd", "Last day", "date"]]],
-  ["Monthly income", [["parents", "From parents (€)", "num", "For living costs"], ["scholarship", "Scholarship (€)", "num"], ["rate", "Exchange rate", "num", "A$ for €1, applies to every month"]]],
+  ["Monthly income", [["parents", "From parents (€)", "num", "For living costs"], ["scholarship", "Scholarship (€)", "num"], ["rateAuto", "Live exchange rate", "switch", "Updates daily when you are online"], ["rate", "A$ for €1", "num", "Your own rate"]]],
   ["Rent", [["rentWeekly", "Rent per week (A$)", "num"], ["rentFirst", "First rent payment", "date"], ["rentFromBudget", "Rent comes out of my budget", "switch", "Off means it is paid separately"]]],
   ["Tuition", [["tuition", "Tuition fee (A$)", "num"], ["tuitionDate", "Tuition due", "date"], ["tuitionFromBudget", "Tuition comes out of my budget", "switch", "Off means it is paid separately"]]],
   ["Trip savings", [["tripSavings", "Saved (€)", "num", "Kept apart from the monthly budget"]]],
@@ -349,6 +351,7 @@ function hintFor(k, fallback) {
   const s = state.settings;
   if (k === "rentWeekly" && s.rentWeekly) return `${money(s.rentWeekly * 2)} every two weeks`;
   if (k === "rentFirst" && s.rentFirst) return `Then every second ${dateText(s.rentFirst, { weekday: "long" })}`;
+  if (k === "rate" && s.rateAuto) return s.rateDate ? `European Central Bank, ${dateText(s.rateDate, { day: "numeric", month: "short" })}` : "Not updated yet";
   return fallback || "";
 }
 function renderForm(host) {
@@ -387,11 +390,45 @@ function changeFigure(host, k, type, input, small, hint) {
   const next = { ...s, [k]: value };
   if (next.stayStart && next.stayEnd && next.stayEnd < next.stayStart) return reject("The last day has to be after the first day.");
   s[k] = value;
+  if (k === "rate" && value !== null) {
+    if (s.rateAuto) toast("Live rate switched off, your own rate is used");
+    s.rateAuto = false;
+    $("f-rateAuto").checked = false;
+  }
+  if (k === "rateAuto") {
+    $("h-rate").textContent = hintFor("rate", "Your own rate");
+    updateRate(true);
+  }
   if (CONFIRMABLE.includes(k)) s.confirmed[k] = true;
   input.closest("label").querySelector("mark")?.remove();
   small.className = "";
   small.textContent = hintFor(k, hint);
   if (host.id === "figuresForm") save();
+}
+
+// ---------- live exchange rate ----------
+let rateChecked = 0;
+async function updateRate(force) {
+  if (preview || !state.settings.rateAuto || (!force && Date.now() - rateChecked < 36e5)) return;
+  let live = null;
+  try {
+    const answer = await fetch(RATE_URL, { signal: AbortSignal.timeout(8000) });
+    if (answer.ok) live = readRate(await answer.json());
+  } catch { /* offline: the last known rate stays */ }
+  const s = state.settings; // may have been replaced by a backup in the meantime
+  if (!live || !s.rateAuto) return;
+  rateChecked = Date.now();
+  if (live.rate === s.rate && live.date === s.rateDate) return;
+  applyLiveRate(s, live, todayDate());
+  if (!settingUp) save();
+  const input = $("f-rate");
+  if (input && document.activeElement !== input) {
+    input.value = s.rate;
+    $("h-rate").textContent = hintFor("rate");
+    $("h-rate").className = "";
+    input.closest("label").querySelector("mark")?.remove();
+  }
+  if (!settingUp && view === "month") renderMonth();
 }
 
 // ---------- backup ----------
@@ -417,6 +454,12 @@ async function exportBackup() {
   save(); render();
   toast("Backup file created");
 }
+async function exportReminders() {
+  if (preview) return toast("Reminders work in the installed app, not in this preview.");
+  const text = remindersFile(state.settings, todayDate());
+  if (!text) return toast("There are no open payments to remind you of.");
+  await deliver("payment-reminders.ics", text, "text/calendar");
+}
 async function exportCsv() {
   if (preview) return toast("Exports work in the installed app, not in this preview.");
   if (!state.expenses.length) return toast("There are no expenses to export yet.");
@@ -430,6 +473,7 @@ async function importFile(file) {
   month = null;
   if (save()) toast("Backup loaded");
   show("month");
+  updateRate(true);
 }
 function confirmReplace(data) {
   $("confirmText").textContent = `Replace the figures and ${plural(state.expenses.length, "expense")} on this phone with the file's figures and ${plural(data.expenses.length, "expense")}?`;
@@ -534,6 +578,7 @@ $("setupDone").addEventListener("click", () => {
   show("month");
 });
 $("exportBackup").addEventListener("click", exportBackup);
+$("remind").addEventListener("click", exportReminders);
 $("exportCsv").addEventListener("click", exportCsv);
 document.querySelectorAll("[data-act=import]").forEach((b) => b.addEventListener("click", () => $("file").click()));
 $("file").addEventListener("change", async () => { const f = $("file").files[0]; $("file").value = ""; if (f) await importFile(f); });
@@ -542,6 +587,7 @@ addEventListener("storage", (ev) => { if (ev.key === KEY && !settingUp) { load()
 let shownDay = todayDate();
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && shownDay !== todayDate()) { shownDay = todayDate(); month = null; if (!settingUp && view !== "figures") render(); }
+  if (!document.hidden) updateRate();
 });
 
 load();
@@ -550,8 +596,18 @@ if (isSetUp(state.settings)) {
   render();
   if (new URLSearchParams(location.search).has("add")) { history.replaceState(null, "", location.pathname); openSheet(); }
 } else startSetup();
+updateRate();
 
 if (!preview) {
   navigator.storage?.persist?.();
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+  if ("serviceWorker" in navigator) {
+    // Look for a new version whenever the app comes to the front, and switch to it unless something is being typed.
+    const updating = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register("sw.js").then((reg) => {
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) reg.update().catch(() => {}); });
+    });
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (updating && !settingUp && !document.querySelector("dialog[open]") && !document.activeElement.matches("input,select")) location.reload();
+    });
+  }
 }
