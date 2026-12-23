@@ -1,24 +1,44 @@
 import {
   CATEGORIES, NUMBERS, CONFIRMABLE, emptySettings, isDate, daysBetween, monthOf, daysIn, localToday,
-  isSetUp, months, monthSummary, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
+  isSetUp, months, monthSummary, balanceByDay, byCategory, tripSummary, payments, parseNumber, cleanSettings, cleanExpense,
   makeBackup, readBackup, toCsv,
 } from "./logic.js";
 
-const KEY = "sydney-finance-tracker.v1";
+const preview = window.TRACKER_PREVIEW; // set only in the preview page: a backup plus a pretended date
+const KEY = "sydney-finance-tracker.v1" + (preview ? ".preview2" : "");
 const BACKUP_EVERY_DAYS = 14;
 const $ = (id) => document.getElementById(id);
-const preview = !!window.TRACKER_PREVIEW;
 
 let state = { settings: emptySettings(), expenses: [], lastBackup: null };
 let view = "month";
 let month = null;
 
 // ---------- small helpers ----------
+const todayDate = () => preview?.today || localToday();
 function el(tag, cls, ...kids) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
   e.append(...kids.filter((k) => k != null));
   return e;
+}
+const SVG = "http://www.w3.org/2000/svg";
+function svg(tag, attrs, ...kids) {
+  const e = document.createElementNS(SVG, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  e.append(...kids);
+  return e;
+}
+const icon = (name) => svg("svg", { "aria-hidden": "true" }, svg("use", { href: "#i-" + name }));
+const ICONS = ["shopping-basket", "utensils", "train-front", "graduation-cap", "martini", "shopping-bag", "tree-palm", "shapes"];
+function categoryTile(category) {
+  const i = CATEGORIES.indexOf(category), t = el("span", "tile", icon(ICONS[i]));
+  t.style.cssText = `background:var(--c${i}b);color:var(--c${i})`;
+  return t;
+}
+function meter(share) {
+  const bar = el("i");
+  bar.style.width = Math.max(0, Math.min(1, share)) * 100 + "%";
+  return el("div", "meter", bar);
 }
 const dateText = (s, opts) => new Date(s + "T00:00:00Z").toLocaleDateString("en-AU", { timeZone: "UTC", ...opts });
 const fmtDate = (s) => dateText(s, { weekday: "short", day: "numeric", month: "short" });
@@ -67,77 +87,140 @@ function toast(text, undo) {
   toastTimer = setTimeout(() => { $("toast").hidden = true; }, undo ? 7000 : 3500);
 }
 
-// ---------- month view ----------
+// ---------- dashboard ----------
 function ledgerRow(label, value, hint, cls) {
   return el("div", cls, el("dt", null, label), el("dd", null, value), hint ? el("small", null, hint) : null);
 }
+function widget(label, value, hint, cls, mark, open) {
+  const b = el(open ? "button" : "div", "widget", el("span", "top", label, mark), el("b", null, value), el("small", cls, hint));
+  if (open) { b.type = "button"; b.addEventListener("click", () => show(open)); }
+  return b;
+}
+function ring(share) {
+  const r = 15.5, around = 2 * Math.PI * r, part = Math.max(0, Math.min(1, share)) * around;
+  const s = svg("svg", { class: "ring", viewBox: "0 0 36 36", "aria-hidden": "true" }, svg("circle", { class: "t", cx: 18, cy: 18, r }));
+  if (part > 0) s.append(svg("circle", { class: "f", cx: 18, cy: 18, r, "stroke-dasharray": `${part} ${around}` }));
+  return s;
+}
+
+// Line: money left per day. Dotted: the same budget spent evenly.
+function drawChart(c, days, lastDay, subText) {
+  const host = $("chart"), w = host.clientWidth, h = 150, points = balanceByDay(state.settings, state.expenses, month, lastDay);
+  const top = Math.max(c.free, 0), bottom = Math.min(0, ...points), span = top - bottom || 1;
+  const x = (d) => 20 + (d / days) * (w - 40), y = (v) => 8 + ((top - v) / span) * (h - 16);
+  const s = svg("svg", { viewBox: `0 0 ${w} ${h}`, role: "img", "aria-label": `Money left over the month. ${$("leftLabel").textContent} ${$("left").textContent}. ${subText}` });
+  if (c.free > 0) s.append(svg("path", { class: "pace", d: `M${x(0)} ${y(c.free)}L${x(days)} ${y(0)}` }));
+  if (lastDay > 0) {
+    s.append(svg("path", { class: "line", d: "M" + points.map((v, d) => `${x(d).toFixed(1)} ${y(v).toFixed(1)}`).join("L") }));
+    const cursor = svg("path", { class: "cursor", d: "" }), dot = svg("circle", { class: "dot", r: 7, cx: x(lastDay), cy: y(points[lastDay]) });
+    s.insertBefore(cursor, s.firstChild);
+    s.append(dot);
+    const place = (d) => { dot.setAttribute("cx", x(d)); dot.setAttribute("cy", y(points[d])); };
+    host.onpointermove = host.onpointerdown = (ev) => {
+      const d = Math.max(1, Math.min(lastDay, Math.round(((ev.clientX - host.getBoundingClientRect().left - 20) / (w - 40)) * days)));
+      place(d);
+      cursor.setAttribute("d", `M${x(d)} 0V${h}`);
+      $("leftSub").textContent = `${fmtDate(`${month}-${String(d).padStart(2, "0")}`)}: ${money(points[d])} left`;
+    };
+    host.onpointerleave = host.onpointerup = host.onpointercancel = () => { place(lastDay); cursor.setAttribute("d", ""); $("leftSub").textContent = subText; };
+  } else host.onpointermove = host.onpointerdown = host.onpointerleave = host.onpointerup = host.onpointercancel = null;
+  host.replaceChildren(s);
+}
 
 function renderMonth() {
-  const s = state.settings, all = months(s), today = localToday(), current = monthOf(today);
+  const s = state.settings, all = months(s), today = todayDate(), current = monthOf(today);
   if (!all.includes(month)) month = all.includes(current) ? current : current > all.at(-1) ? all.at(-1) : all[0];
-  const c = monthSummary(s, state.expenses, month), i = all.indexOf(month), days = daysIn(month);
-  $("monthLabel").textContent = fmtMonth(month);
-  $("prevM").disabled = i === 0;
-  $("nextM").disabled = i === all.length - 1;
+  const c = monthSummary(s, state.expenses, month), days = daysIn(month), dayNow = Number(today.slice(8));
+  const over = c.left < 0, isNow = month === current, daysLeft = days - dayNow + 1;
+  const mine = state.expenses.filter((e) => monthOf(e.date) === month);
 
-  const over = c.left < 0, isNow = month === current, daysLeft = days - Number(today.slice(8)) + 1;
-  $("harbour").classList.toggle("over", over);
-  $("leftLabel").textContent = over ? "Over budget by" : month < current ? "Left over" : "Left to spend";
+  $("sampleNote").hidden = !preview;
+  if (preview) $("sampleNote").textContent = preview.note;
+  $("hero").classList.toggle("over", over);
+  $("leftLabel").textContent = `${over ? "Over budget" : month < current ? "Left over" : "Left to spend"} in ${dateText(month + "-01", { month: "long" })}`;
   $("left").textContent = money(Math.abs(c.left));
-  $("leftSub").textContent = over ? `Spent ${money(c.spent)} of ${money(Math.max(0, c.free))}`
+  const sub = over ? `Spent ${money(c.spent)} of ${money(Math.max(0, c.free))}`
     : isNow ? `${money(c.left / daysLeft)} a day for the ${plural(daysLeft, "day")} left`
     : month > current ? `About ${money(c.left / days)} a day or ${money((c.left * 7) / days)} a week`
-    : "This month is over";
-  const share = c.free > 0 ? Math.max(0, Math.min(1, c.left / c.free)) : 0;
-  $("water").style.height = share * 82 + (share > 0 ? 5 : 0) + "%";
-  $("water").hidden = share === 0;
-  $("pace").hidden = !isNow || c.free <= 0;
-  $("pace").style.bottom = (daysLeft / days) * 82 + 5 + "%";
+    : `Spent ${money(c.spent)} of ${money(c.free)}`;
+  $("leftSub").textContent = sub;
+  const lastDay = isNow ? dayNow : month < current ? days : Math.max(0, ...mine.filter((e) => e.pot === "budget").map((e) => Number(e.date.slice(8))));
+  drawChart(c, days, lastDay, sub);
+  const ahead = c.free > 0 && isNow ? (c.free * dayNow) / days - c.spent : null;
+  $("paceNote").className = ahead === null ? "" : ahead < 0 ? "bad" : "good";
+  $("paceNote").textContent = ahead === null ? "" : `${money(Math.abs(ahead))} ${ahead < 0 ? "less" : "more"} left than planned`;
 
+  $("monthPick").replaceChildren(...all.map((m) => monthButton(m, [dateText(m + "-01", { month: "short" })], fmtMonth(m))));
+  const on = $("monthPick").querySelector("[aria-pressed=true]");
+  $("monthPick").scrollLeft = on.offsetLeft - ($("monthPick").clientWidth - on.offsetWidth) / 2;
+
+  renderBackupHint(today);
+
+  // Tiles
+  const t = tripSummary(s, state.expenses), due = payments(s), next = due.find((p) => !p.paid), paid = due.filter((p) => p.paid).length;
+  const [cls, when] = next ? dueText(next, today) : ["", due.length ? "Everything is paid" : "Add rent under Settings"];
+  $("tiles").replaceChildren(
+    widget("Next payment", next ? money(next.amount) : "None", next ? `${next.key === "tuition" ? "Tuition" : "Rent"} ${when}` : when, cls, null, "payments"),
+    widget("Trip savings", money(t.left), `left of ${money(t.total)}`, "", ring(t.total ? t.left / t.total : 0)),
+    widget("Paid", `${paid} of ${due.length}`, `${money(due.reduce((a, p) => a + (p.paid ? 0 : p.amount), 0))} still to pay`, "", ring(due.length ? paid / due.length : 0), "payments"),
+    widget("Spent", money(c.spent), c.free > 0 ? `${Math.round((c.spent / c.free) * 100)}% of ${money(c.free)}` : "No budget this month", "", ring(c.free > 0 ? c.spent / c.free : 0), "expenses"),
+  );
+
+  const cats = byCategory(state.expenses, month);
+  $("byCategory").replaceChildren(...(cats.length ? cats.map((k) => el("div", "row", categoryTile(k.category), el("div", "what", el("div", "line", el("span", null, k.category), el("span", "amt", money(k.amount, 2))), meter(k.amount / cats[0].amount)))) : [el("p", "empty", "Your spending by category appears here.")]));
+
+  const latest = newestFirst(mine).slice(0, 4);
+  $("seeAll").hidden = !state.expenses.length;
+  $("recent").replaceChildren(...(latest.length ? latest.map(expenseRow) : [el("p", "empty", "Nothing logged for this month. Tap the plus button to add an expense.")]));
+
+  // Semester
+  const sums = all.map((m) => monthSummary(s, state.expenses, m)), total = (k) => sums.reduce((a, x) => a + x[k], 0);
+  $("semester").replaceChildren(
+    el("div", "months", ...all.map((m, i) => {
+      const k = sums[i], fill = el("i");
+      fill.style.height = (k.free > 0 ? Math.min(1, k.spent / k.free) : k.spent > 0 ? 1 : 0) * 100 + "%";
+      return monthButton(m, [el("div", "col" + (k.left < 0 ? " full" : ""), fill), dateText(m + "-01", { month: "short" })], `${fmtMonth(m)}: spent ${money(k.spent)} of ${money(k.free)}`);
+    })),
+    el("p", "note", `Spent ${money(total("spent"))} of ${money(total("free"))} for living. Each bar shows how much of a month's budget is used.`));
+
+  // Budget
+  $("budgetTitle").textContent = `Budget for ${dateText(month + "-01", { month: "long" })}`;
   const rentHint = `${plural(c.rentCount, "payment")} of ${money(s.rentWeekly * 2)}`;
-  const rows = [ledgerRow("Income", money(c.income), `${euro(s.parents)} from parents and ${euro(s.scholarship)} scholarship, at ${s.rate}`)];
+  const rows = [ledgerRow("Parents", money(s.parents * s.rate), euro(s.parents)), ledgerRow("Scholarship", money(s.scholarship * s.rate), euro(s.scholarship))];
   if (s.rentFromBudget) rows.push(ledgerRow("Rent", money(-c.rent), rentHint));
   if (s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition", money(-c.tuition), "Due " + fmtDate(s.tuitionDate)));
-  rows.push(ledgerRow("Spent so far", money(-c.spent)), ledgerRow("Left to spend", money(c.left), null, "sum"));
+  rows.push(ledgerRow("For living", money(c.free), `At A$${s.rate} for €1`, "sum"));
   if (!s.rentFromBudget && c.rent) rows.push(ledgerRow("Rent, paid separately", money(c.rent), rentHint));
   if (!s.tuitionFromBudget && c.tuition) rows.push(ledgerRow("Tuition, paid separately", money(c.tuition), "Due " + fmtDate(s.tuitionDate)));
   $("ledger").replaceChildren(...rows);
-
-  const next = payments(s).find((p) => !p.paid);
-  $("nextPay").hidden = !next;
-  if (next) $("nextPay").replaceChildren(el("h2", null, "Next payment"), paymentRow(next, today));
-
-  const t = tripSummary(s, state.expenses);
-  $("trip").replaceChildren(ledgerRow("Saved", money(t.total), `${euro(s.tripSavings)} at ${s.rate}`), ledgerRow("Used for trips", money(-t.used)), ledgerRow("Left for trips", money(t.left), null, "sum"));
-
-  $("plan").replaceChildren(...all.map((m) => {
-    const k = monthSummary(s, state.expenses, m);
-    const notes = [];
-    if (k.rentCount) notes.push(plural(k.rentCount, "rent payment"));
-    if (k.tuition) notes.push("tuition due");
-    const b = el("button", "row", el("span", "what", fmtMonth(m), notes.length ? el("small", null, notes.join(", ")) : null), el("span", "amt" + (k.free < 0 ? " neg" : ""), money(k.free)));
-    b.type = "button";
-    b.setAttribute("aria-current", String(m === month));
-    b.addEventListener("click", () => { month = m; renderMonth(); scrollTo({ top: 0, behavior: "smooth" }); });
-    return b;
-  }));
-
+}
+function monthButton(m, content, label) {
+  const b = el("button", null, ...content);
+  b.type = "button";
+  b.setAttribute("aria-pressed", String(m === month));
+  b.setAttribute("aria-label", label);
+  b.addEventListener("click", () => { month = m; renderMonth(); });
+  return b;
+}
+function renderBackupHint(today) {
   const since = state.lastBackup || state.expenses.reduce((a, e) => (!a || e.ts < a ? e.ts : a), 0);
   const age = since ? daysBetween(typeof since === "string" ? since : localToday(new Date(since)), today) : 0;
   const due = !preview && state.expenses.length > 0 && age >= BACKUP_EVERY_DAYS;
   $("backupHint").hidden = !due;
-  if (due) {
-    const b = el("button", "link", "Save a backup file");
-    b.type = "button";
-    b.addEventListener("click", exportBackup);
-    $("backupHint").replaceChildren(state.lastBackup ? `Your last backup is ${plural(age, "day")} old.` : "You have no backup of your expenses yet.", el("br"), b);
-  }
+  if (!due) return;
+  const b = el("button", null, "Save a backup file");
+  b.type = "button";
+  b.addEventListener("click", exportBackup);
+  $("backupHint").replaceChildren(state.lastBackup ? `Your last backup is ${plural(age, "day")} old.` : "You have no backup of your expenses yet.", el("br"), b);
 }
 
 // ---------- payments ----------
-function paymentRow(p, today) {
+function dueText(p, today) {
   const n = daysBetween(today, p.date);
-  const [cls, when] = p.paid ? ["", "paid"] : n < 0 ? ["late", `${plural(-n, "day")} overdue`] : n === 0 ? ["soon", "due today"] : [n <= 7 ? "soon" : "", `in ${plural(n, "day")}`];
+  return n < 0 ? ["late", `${plural(-n, "day")} overdue`] : n === 0 ? ["soon", "due today"] : [n <= 7 ? "soon" : "", `in ${plural(n, "day")}`];
+}
+function paymentRow(p, today) {
+  const [cls, when] = p.paid ? ["", "paid"] : dueText(p, today);
   const box = el("input");
   box.type = "checkbox";
   box.checked = p.paid;
@@ -151,33 +234,36 @@ function paymentRow(p, today) {
     const paid = box.checked;
     if (set(paid)) toast(paid ? `${p.label} marked as paid` : `${p.label} marked as not paid`, () => set(!paid));
   });
-  return el("label", "row" + (p.paid ? " paid" : ""), box, el("span", "what", el("span", null, p.label), el("small", cls, `${fmtDate(p.date)}, ${when}`)), el("span", "amt", money(p.amount)));
+  return el("label", "row" + (p.paid ? " paid" : ""), box, el("span", "what", p.label, el("small", cls, `${fmtDate(p.date)}, ${when}`)), el("span", "amt", money(p.amount)));
 }
 function renderPayments() {
-  const all = payments(state.settings), today = localToday(), open = all.filter((p) => !p.paid), paid = all.filter((p) => p.paid);
-  $("paySub").textContent = !all.length ? "Enter your rent and tuition under Figures to see what is due."
+  const all = payments(state.settings), today = todayDate(), open = all.filter((p) => !p.paid), paid = all.filter((p) => p.paid);
+  $("paySub").textContent = !all.length ? "Enter your rent and tuition under Settings to see what is due."
     : open.length ? `Tick a payment once it has left the account. ${money(open.reduce((a, p) => a + p.amount, 0))} still to pay.` : "Everything is paid.";
-  $("payments").replaceChildren(...open.map((p) => paymentRow(p, today)), ...(paid.length ? [el("div", "group", el("h2", null, "Paid"))] : []), ...paid.map((p) => paymentRow(p, today)));
+  const part = (title, list) => (list.length ? [el("section", null, el("h2", null, title), el("div", "group", ...list.map((p) => paymentRow(p, today))))] : []);
+  $("payments").replaceChildren(...part("To pay", open), ...part("Paid", paid));
 }
 
 // ---------- expenses ----------
+const newestFirst = (list) => [...list].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.ts - a.ts));
+function expenseRow(e) {
+  const b = el("button", "row", categoryTile(e.category),
+    el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot === "trip" && "from trip savings"].filter(Boolean).join(", "))),
+    el("span", "amt", money(e.amount, 2)));
+  b.type = "button";
+  b.setAttribute("aria-label", `Edit ${e.note || e.category}, ${money(e.amount, 2)}, ${fmtDate(e.date)}`);
+  b.addEventListener("click", () => openSheet(e));
+  return b;
+}
 function renderExpenses() {
-  const s = state.settings, stay = months(s), groups = new Map();
-  const sorted = [...state.expenses].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.ts - a.ts));
-  for (const e of sorted) groups.set(monthOf(e.date), [...(groups.get(monthOf(e.date)) || []), e]);
-  const out = [];
+  const stay = months(state.settings), groups = new Map(), out = [];
+  for (const e of newestFirst(state.expenses)) groups.set(monthOf(e.date), [...(groups.get(monthOf(e.date)) || []), e]);
   for (const [m, list] of groups) {
-    out.push(el("div", "group", el("h2", null, fmtMonth(m)), el("span", null, money(list.reduce((a, e) => a + e.amount, 0), 2))));
-    if (!stay.includes(m) && list.some((e) => e.pot === "budget")) out.push(el("p", "muted", "Outside your stay, so not counted in any monthly budget."));
-    for (const e of list) {
-      const b = el("button", "row", el("span", "what", e.note || e.category, el("small", null, [fmtDate(e.date), e.note && e.category, e.pot === "trip" && "from trip savings"].filter(Boolean).join(", "))), el("span", "amt", money(e.amount, 2)));
-      b.type = "button";
-      b.setAttribute("aria-label", `Edit ${e.note || e.category}, ${money(e.amount, 2)}, ${fmtDate(e.date)}`);
-      b.addEventListener("click", () => openSheet(e));
-      out.push(b);
-    }
+    out.push(el("div", "day", el("h2", null, fmtMonth(m)), el("span", null, money(list.reduce((a, e) => a + e.amount, 0), 2))));
+    if (!stay.includes(m) && list.some((e) => e.pot === "budget")) out.push(el("p", "foot", "Outside your stay, so not counted in any monthly budget."));
+    out.push(el("div", "group", ...list.map(expenseRow)));
   }
-  if (!out.length) out.push(el("p", "empty", "Nothing logged yet. Tap the plus button to add your first expense."));
+  if (!out.length) out.push(el("p", "lead", "Nothing logged yet. Tap the plus button to add your first expense."));
   $("expenses").replaceChildren(...out);
 }
 
@@ -198,7 +284,7 @@ function pressKey(k) {
 function chooseCategory(c, setPot = true) {
   category = c;
   for (const b of $("cats").children) {
-    const on = b.textContent === c;
+    const on = b.dataset.category === c;
     b.setAttribute("aria-checked", String(on));
     b.tabIndex = on ? 0 : -1;
   }
@@ -216,7 +302,7 @@ function openSheet(expense) {
   $("sheetTitle").textContent = expense ? "Edit expense" : "Add expense";
   $("sheetSave").textContent = expense ? "Save changes" : "Add expense";
   $("sheetDelete").hidden = !expense;
-  $("e-date").value = expense ? expense.date : localToday();
+  $("e-date").value = expense ? expense.date : todayDate();
   $("e-note").value = expense ? expense.note : "";
   chooseCategory(expense ? expense.category : CATEGORIES[0]);
   if (expense) $("e-pot").value = expense.pot;
@@ -251,13 +337,13 @@ function deleteExpense() {
   toast(`Deleted ${money(e.amount, 2)} for ${e.category}`, () => { state.expenses = [...state.expenses, e]; save(); render(); });
 }
 
-// ---------- figures form, shared by setup and the Figures tab ----------
+// ---------- figures form, shared by setup and the Settings tab ----------
 const FIELDS = [
   ["Your stay", [["stayStart", "First day", "date"], ["stayEnd", "Last day", "date"]]],
-  ["Monthly income", [["parents", "Budget from parents (€)", "num", "For living costs"], ["scholarship", "Scholarship (€)", "num"], ["rate", "Exchange rate, A$ for €1", "num", "Applies to every month"]]],
-  ["Rent", [["rentWeekly", "Rent per week (A$)", "num"], ["rentFirst", "First rent payment", "date"], ["rentFromBudget", "Rent comes out of my monthly budget", "switch", "Leave this off if it is paid separately. It still shows under Payments."]]],
-  ["Tuition", [["tuition", "Tuition fee (A$)", "num"], ["tuitionDate", "Tuition due", "date"], ["tuitionFromBudget", "Tuition comes out of my monthly budget", "switch", "Leave this off if it is paid separately. It still shows under Payments."]]],
-  ["Trip savings", [["tripSavings", "Savings for trips (€)", "num", "Kept apart from the monthly budget"]]],
+  ["Monthly income", [["parents", "From parents (€)", "num", "For living costs"], ["scholarship", "Scholarship (€)", "num"], ["rate", "Exchange rate", "num", "A$ for €1, applies to every month"]]],
+  ["Rent", [["rentWeekly", "Rent per week (A$)", "num"], ["rentFirst", "First rent payment", "date"], ["rentFromBudget", "Rent comes out of my budget", "switch", "Off means it is paid separately"]]],
+  ["Tuition", [["tuition", "Tuition fee (A$)", "num"], ["tuitionDate", "Tuition due", "date"], ["tuitionFromBudget", "Tuition comes out of my budget", "switch", "Off means it is paid separately"]]],
+  ["Trip savings", [["tripSavings", "Saved (€)", "num", "Kept apart from the monthly budget"]]],
 ];
 function hintFor(k, fallback) {
   const s = state.settings;
@@ -267,7 +353,7 @@ function hintFor(k, fallback) {
 }
 function renderForm(host) {
   const s = state.settings;
-  host.replaceChildren(...FIELDS.map(([title, fields]) => el("section", null, el("h2", null, title), el("div", "fields", ...fields.map(([k, label, type, hint]) => {
+  host.replaceChildren(...FIELDS.map(([title, fields]) => el("section", null, el("h2", null, title), el("div", "group", ...fields.map(([k, label, type, hint]) => {
     const input = el("input");
     input.id = "f-" + k;
     const small = el("small", null, hintFor(k, hint));
@@ -277,12 +363,12 @@ function renderForm(host) {
     if (type === "switch") {
       input.type = "checkbox";
       input.checked = s[k];
-      return el("label", "switch", input, el("span", null, label, small));
+      return el("label", "field", el("span", "what", label, small), input);
     }
     if (type === "date") { input.type = "date"; input.value = s[k] || ""; }
     else { input.type = "text"; input.inputMode = "decimal"; input.autocomplete = "off"; input.value = s[k] ?? ""; }
     const toConfirm = CONFIRMABLE.includes(k) && s[k] != null && !s.confirmed[k];
-    return el("label", null, label, toConfirm ? el("mark", null, "to confirm") : null, input, small);
+    return el("label", "field", el("span", "what", label, toConfirm ? el("mark", null, "to confirm") : null, small), input);
   })))));
 }
 function changeFigure(host, k, type, input, small, hint) {
@@ -302,7 +388,7 @@ function changeFigure(host, k, type, input, small, hint) {
   if (next.stayStart && next.stayEnd && next.stayEnd < next.stayStart) return reject("The last day has to be after the first day.");
   s[k] = value;
   if (CONFIRMABLE.includes(k)) s.confirmed[k] = true;
-  input.parentElement.querySelector("mark")?.remove();
+  input.closest("label").querySelector("mark")?.remove();
   small.className = "";
   small.textContent = hintFor(k, hint);
   if (host.id === "figuresForm") save();
@@ -326,21 +412,21 @@ async function deliver(name, text, type) {
 }
 async function exportBackup() {
   if (preview) return toast("Backups work in the installed app, not in this preview.");
-  if (!(await deliver(`finances-backup-${localToday()}.json`, makeBackup(state), "application/json"))) return;
-  state.lastBackup = localToday();
+  if (!(await deliver(`finances-backup-${todayDate()}.json`, makeBackup(state), "application/json"))) return;
+  state.lastBackup = todayDate();
   save(); render();
   toast("Backup file created");
 }
 async function exportCsv() {
   if (preview) return toast("Exports work in the installed app, not in this preview.");
   if (!state.expenses.length) return toast("There are no expenses to export yet.");
-  await deliver(`expenses-${localToday()}.csv`, "\ufeff" + toCsv(state.expenses), "text/csv");
+  await deliver(`expenses-${todayDate()}.csv`, "\ufeff" + toCsv(state.expenses), "text/csv");
 }
 async function importFile(file) {
   const data = readBackup(await file.text());
   if (!data) return toast("That is not a backup file from this app. Nothing was changed.");
   if (isSetUp(state.settings) && !(await confirmReplace(data))) return;
-  state = { ...data, lastBackup: localToday() };
+  state = { ...data, lastBackup: todayDate() };
   month = null;
   if (save()) toast("Backup loaded");
   show("month");
@@ -361,7 +447,7 @@ function render() {
   $("setup").hidden = ready;
   $("app").hidden = !ready;
   if (!ready) return;
-  $("setupForm").replaceChildren(); // it uses the same field ids as the Figures tab
+  $("setupForm").replaceChildren(); // it uses the same field ids as the Settings tab
   for (const v of ["month", "expenses", "payments", "figures"]) $("v-" + v).hidden = v !== view;
   document.querySelectorAll("nav [data-view]").forEach((b) => (b.dataset.view === view ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current")));
   if (view === "month") renderMonth();
@@ -388,8 +474,9 @@ function startSetup() {
 
 // ---------- start ----------
 for (const c of CATEGORIES) {
-  const b = el("button", null, c);
+  const b = el("button", null, categoryTile(c), c);
   b.type = "button";
+  b.dataset.category = c;
   b.setAttribute("role", "radio");
   b.addEventListener("click", () => chooseCategory(c));
   $("cats").append(b);
@@ -403,7 +490,7 @@ $("cats").addEventListener("keydown", (ev) => {
   $("cats").children[i].focus();
 });
 for (const k of ["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "back"]) {
-  const b = el("button", null, k === "back" ? "⌫" : k);
+  const b = el("button", null, k === "back" ? icon("delete") : k);
   b.type = "button";
   if (k === "back") b.setAttribute("aria-label", "Delete last digit");
   b.addEventListener("click", () => pressKey(k));
@@ -414,6 +501,22 @@ $("sheet").addEventListener("keydown", (ev) => {
   const k = ev.key === "Backspace" ? "back" : ev.key === "," ? "." : ev.key;
   if (/^(\d|\.|back)$/.test(k)) { ev.preventDefault(); pressKey(k); }
 });
+// Drag the sheet down by its header to close it.
+let dragFrom = null;
+const sheetHeader = $("sheet").querySelector("header");
+sheetHeader.addEventListener("pointerdown", (ev) => {
+  if (ev.target.closest("button")) return;
+  dragFrom = ev.clientY;
+  sheetHeader.setPointerCapture(ev.pointerId);
+});
+sheetHeader.addEventListener("pointermove", (ev) => { if (dragFrom !== null) $("sheet").style.translate = `0 ${Math.max(0, ev.clientY - dragFrom)}px`; });
+for (const type of ["pointerup", "pointercancel"]) sheetHeader.addEventListener(type, (ev) => {
+  if (dragFrom === null) return;
+  const far = type === "pointerup" && ev.clientY - dragFrom > 90;
+  dragFrom = null;
+  $("sheet").style.translate = "";
+  if (far) $("sheet").close();
+});
 $("sheet").addEventListener("click", (ev) => { if (ev.target === $("sheet")) $("sheet").close(); });
 $("expForm").addEventListener("submit", saveSheet);
 $("sheetClose").addEventListener("click", () => $("sheet").close());
@@ -421,9 +524,8 @@ $("sheetDelete").addEventListener("click", deleteExpense);
 $("e-date").addEventListener("change", () => sheetMessage());
 $("e-pot").addEventListener("change", () => sheetMessage());
 $("openAdd").addEventListener("click", () => openSheet());
-document.querySelectorAll("nav [data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
-$("prevM").addEventListener("click", () => { const a = months(state.settings); month = a[a.indexOf(month) - 1]; renderMonth(); });
-$("nextM").addEventListener("click", () => { const a = months(state.settings); month = a[a.indexOf(month) + 1]; renderMonth(); });
+document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
+addEventListener("resize", () => { if (!settingUp && view === "month" && isSetUp(state.settings)) renderMonth(); });
 $("setupDone").addEventListener("click", () => {
   const s = state.settings;
   if (!isSetUp(s)) { $("setupError").textContent = "Enter your first day, your last day and the exchange rate to start."; return; }
@@ -437,13 +539,13 @@ document.querySelectorAll("[data-act=import]").forEach((b) => b.addEventListener
 $("file").addEventListener("change", async () => { const f = $("file").files[0]; $("file").value = ""; if (f) await importFile(f); });
 // Another tab changed the data, or the app comes back on a new day.
 addEventListener("storage", (ev) => { if (ev.key === KEY && !settingUp) { load(); render(); } });
-let shownDay = localToday();
+let shownDay = todayDate();
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && shownDay !== localToday()) { shownDay = localToday(); month = null; if (!settingUp && view !== "figures") render(); }
+  if (!document.hidden && shownDay !== todayDate()) { shownDay = todayDate(); month = null; if (!settingUp && view !== "figures") render(); }
 });
 
 load();
-if (preview && !isSetUp(state.settings)) state = { ...readBackup(JSON.stringify(window.TRACKER_PREVIEW)), lastBackup: null };
+if (preview && !isSetUp(state.settings)) state = { ...readBackup(JSON.stringify(preview)), lastBackup: null };
 if (isSetUp(state.settings)) {
   render();
   if (new URLSearchParams(location.search).has("add")) { history.replaceState(null, "", location.pathname); openSheet(); }

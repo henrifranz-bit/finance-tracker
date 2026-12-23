@@ -15,6 +15,7 @@ const server = http.createServer((q, r) => {
   const { defaultBrowserType, ...iphone } = devices["iPhone 13"];
   const ctx = await browser.newContext({ ...iphone, locale: "de-DE", timezoneId: "Australia/Sydney", acceptDownloads: true });
   const page = await ctx.newPage(), errors = [];
+  page.setDefaultTimeout(6000);
   page.on("pageerror", (e) => errors.push(e.message)); page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   await page.clock.setFixedTime(new Date("2027-03-20T09:00:00+11:00"));
   const shot = async (n) => { if (shots) { await page.waitForTimeout(800); await page.screenshot({ path: `${shots}/${n}.png` }); } };
@@ -44,25 +45,39 @@ const server = http.createServer((q, r) => {
   const add = async (amount, cat, fill = {}) => { await page.click("#openAdd"); for (const k of amount) await page.keyboard.press(k); await page.click(`#cats button:text-is("${cat}")`); for (const [s, v] of Object.entries(fill)) await page.fill(s, v); await page.click("#sheetSave"); };
   await add("1457,5", "Shopping", { "#e-note": "Surfboard" });
   assert.equal(await text("#left"), "A$1,200");
-  await add("80", "Trip"); assert.equal(await text("#left"), "A$1,200"); assert.match(await text("#trip"), /A\$100/);
+  await add("80", "Trip"); assert.equal(await text("#left"), "A$1,200"); assert.match(await text("#tiles"), /A\$100\nleft of A\$180/);
   await add("15", "Other", { "#e-date": "2026-12-24" }); assert.equal(await text("#left"), "A$1,200");
   await page.evaluate(() => { document.querySelector("#toast").hidden = true; }); await shot("month");
   if (shots) await page.screenshot({ path: `${shots}/month-full.png`, fullPage: true });
 
+  // Dashboard: scrub the chart, switch month and back
+  assert.match(await text("#byCategory"), /Shopping[^]*Eating out/);
+  const box = await page.locator("#chart").boundingBox();
+  await page.mouse.move(box.x + 60, box.y + 50); assert.match(await text("#leftSub"), /Mar: A\$2,700 left/);
+  await page.mouse.move(5, 5); assert.match(await text("#leftSub"), /a day for the 12 days left/);
+  await page.click('#monthPick button:text-is("Apr")'); assert.equal(await text("#left"), "A$2,700"); await fits();
+  await page.click('#semester button:has-text("Mar")'); assert.equal(await text("#left"), "A$1,200");
+
+  // Drag the sheet closed
+  await page.click("#openAdd"); await page.waitForTimeout(400);
+  const head = await page.locator("#sheet header").boundingBox();
+  await page.mouse.move(150, head.y + 20); await page.mouse.down(); await page.mouse.move(150, head.y + 220, { steps: 4 }); await page.mouse.up();
+  assert.equal(await page.locator("#sheet[open]").count(), 0);
+
   // Edit, delete, undo
   await tab("expenses"); await fits(); await shot("expenses");
-  await page.click('.row:has-text("Surfboard")'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click("#sheetSave");
-  assert.match(await text('.row:has-text("Surfboard")'), /1,457\.00/);
-  await page.click('.row:has-text("Surfboard")'); await page.click("#sheetDelete");
-  assert.equal(await page.locator('.row:has-text("Surfboard")').count(), 0);
-  await page.click("#toast button"); assert.equal(await page.locator('.row:has-text("Surfboard")').count(), 1);
+  await page.click('#expenses .row:has-text("Surfboard")'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click('#keys [aria-label="Delete last digit"]'); await page.click("#sheetSave");
+  assert.match(await text('#expenses .row:has-text("Surfboard")'), /1,457\.00/);
+  await page.click('#expenses .row:has-text("Surfboard")'); await page.click("#sheetDelete");
+  assert.equal(await page.locator('#expenses .row:has-text("Surfboard")').count(), 0);
+  await page.click("#toast button"); assert.equal(await page.locator('#expenses .row:has-text("Surfboard")').count(), 1);
 
   // Payments
   await tab("payments"); await fits(); assert.match(await text("#payments"), /overdue/); await shot("payments");
   await page.locator("#payments input").first().click(); assert.equal(await page.locator("#payments .row.paid").count(), 1);
 
   // Figures: bad input is refused
-  await tab("figures"); await fits(); await shot("figures");
+  await tab("figures"); await fits(); await shot("figures"); if (shots) await page.screenshot({ path: `${shots}/figures-full.png`, fullPage: true });
   await page.fill("#f-rate", "abc"); await page.locator("#f-rate").blur(); assert.equal(await page.inputValue("#f-rate"), "1.8");
   await page.fill("#f-stayEnd", "2026-01-01"); await page.locator("#f-stayEnd").blur(); assert.equal(await page.inputValue("#f-stayEnd"), "2027-04-30");
 
@@ -86,11 +101,10 @@ const server = http.createServer((q, r) => {
   await page.goto(url + "?add"); await page.locator("#sheet[open]").waitFor(); await page.click("#sheetClose");
   await add("5", "Groceries"); await page.reload(); await tab("expenses");
   assert.match(await text("#expenses"), /5\.00/); assert.notDeepStrictEqual(await saved(page), before);
-  assert.ok(await page.evaluate(() => document.fonts.ready.then(() => document.fonts.check("700 20px Bricolage"))));
 
   // Over budget, small phone, dark
   await add("4000", "Uni"); await tab("month"); assert.match(await text("#leftLabel"), /Over budget/); 
-  await page.emulateMedia({ colorScheme: "dark" }); await page.setViewportSize({ width: 320, height: 568 }); await fits(); await shot("dark-over-small");
+  await page.emulateMedia({ colorScheme: "dark" }); await page.setViewportSize({ width: 320, height: 568 }); await fits(); await shot("dark-over-small"); if (shots) await page.screenshot({ path: `${shots}/dark-full.png`, fullPage: true });
   await page.click("#openAdd"); await shot("dark-add-small"); 
   assert.deepEqual(errors, []);
   await browser.close(); console.log("phone run passed");

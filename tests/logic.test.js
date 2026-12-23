@@ -53,3 +53,12 @@ test("the table export escapes commas, quotes and formulas", () => {
   assert.match(L.toCsv([exp({ note: 'a, "b"' })]), /"a, ""b"""/);
   assert.match(L.toCsv([exp({ note: "=1+1" })]), /,'=1\+1,/);
 });
+test("the balance line starts at the budget and ends at what is left", () => {
+  const e = [exp({ date: "2027-03-01", amount: 100 }), exp({ date: "2027-03-03", amount: 50.5 }), exp({ date: "2027-03-02", pot: "trip" }), exp({ date: "2027-04-01" })];
+  assert.deepEqual(L.balanceByDay(base, e, "2027-03", 3), [3000, 2900, 2900, 2849.5]);
+  assert.equal(L.balanceByDay(base, e, "2027-03", 31).at(-1), L.monthSummary(base, e, "2027-03").left);
+});
+test("categories are summed for the month, largest first, without trip savings", () => {
+  const e = [exp({ amount: 5 }), exp({ category: "Uni", amount: 30 }), exp({ amount: 7.5 }), exp({ category: "Trip", pot: "trip" }), exp({ date: "2027-04-01" })];
+  assert.deepEqual(L.byCategory(e, "2027-03"), [{ category: "Uni", amount: 30 }, { category: "Groceries", amount: 12.5 }]);
+});

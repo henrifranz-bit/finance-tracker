@@ -68,6 +68,24 @@ export function monthSummary(s, expenses, m) {
   return { income, rentCount, rent, tuition, free, spent, left: cents(free - spent) };
 }
 
+// Money left at the end of each day of the month, up to and including `lastDay`. Entry 0 is the start of the month.
+export function balanceByDay(s, expenses, m, lastDay) {
+  const spent = Array(lastDay + 1).fill(0);
+  for (const e of expenses) {
+    const day = Number(e.date.slice(8));
+    if (e.pot === "budget" && monthOf(e.date) === m && day <= lastDay) spent[day] += e.amount;
+  }
+  let left = monthSummary(s, [], m).free;
+  return spent.map((x) => (left = cents(left - x)));
+}
+
+// Budget spending of a month per category, largest first.
+export function byCategory(expenses, m) {
+  const totals = new Map();
+  for (const e of expenses) if (e.pot === "budget" && monthOf(e.date) === m) totals.set(e.category, (totals.get(e.category) || 0) + e.amount);
+  return [...totals].map(([category, amount]) => ({ category, amount: cents(amount) })).sort((a, b) => b.amount - a.amount);
+}
+
 export function tripSummary(s, expenses) {
   const total = cents((s.tripSavings || 0) * s.rate);
   let used = 0;
